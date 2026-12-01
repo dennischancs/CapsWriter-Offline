@@ -74,7 +74,7 @@ target_include_directories(capswriter PRIVATE
 target_link_libraries(capswriter PRIVATE
     d2d1          # Direct2D
     dwrite        # DirectWrite
-    wicodec       # WIC for image decoding (placeholder)
+    windowscodecs # WIC (Windows Imaging Component)
     shcore        # DPI awareness
     shell32       # Shell_NotifyIconW, ShellExecuteW, IDropTarget
     ole32         # COM (IDropTarget, CoInitializeEx)
