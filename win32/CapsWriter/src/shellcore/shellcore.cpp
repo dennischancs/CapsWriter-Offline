@@ -73,7 +73,9 @@ bool is_port_open(uint16_t port) {
 bool prepare_succeeded(std::string_view output) {
     // Last non-empty line must start with "ready ".
     std::string last;
-    std::istringstream ss(std::string(output));
+    // Use brace initialization to avoid Most Vexing Parse.
+    std::string copy(output);
+    std::istringstream ss{copy};
     std::string line;
     while (std::getline(ss, line)) {
         // Trim whitespace.
