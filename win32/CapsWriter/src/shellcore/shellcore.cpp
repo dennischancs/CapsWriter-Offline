@@ -1,10 +1,10 @@
+#include "shellcore/shellcore.h"
+#include "shellcore/progress.h"
+
 // Winsock2 must come before windows.h to avoid WSAStartup macro conflicts.
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-
-#include "shellcore/shellcore.h"
-#include "shellcore/progress.h"
 
 #include <algorithm>
 #include <cassert>
@@ -122,9 +122,10 @@ int semantic_unit_count(std::string_view text) {
     // CJK characters (U+4E00-U+9FFF, U+3400-U+4DBF, U+F900-U+FAFF)
     // + ASCII words + digits.
     static const std::regex kUnit(R"([\u4e00-\u9fff\u3400-\u4dbf\u{f900}-\u{faff}]+|[A-Za-z]+|\d+)");
+    std::string t(text);  // regex needs std::string iterators, not string_view.
     return static_cast<int>(
         std::distance(
-            std::sregex_iterator(text.begin(), text.end(), kUnit),
+            std::sregex_iterator(t.begin(), t.end(), kUnit),
             std::sregex_iterator()
         )
     );
@@ -415,8 +416,10 @@ std::string resolve_auto_variant(uint64_t memory_bytes, const std::vector<std::w
     };
     const wchar_t** order = memory_bytes >= (uint64_t)16 * 1024 * 1024 * 1024
                             ? kLargeOrder : kSmallOrder;
+    const int kOrderSize = 4;
 
-    for (auto* variant : order) {
+    for (int i = 0; i < kOrderSize; ++i) {
+        const wchar_t* variant = order[i];
         auto* folder = qwen_folder_for_id(std::wstring(L"qwen_asr:") + variant);
         if (!folder) continue;
         auto it = std::find_if(installed_qwen_folders.begin(), installed_qwen_folders.end(),
@@ -425,7 +428,7 @@ std::string resolve_auto_variant(uint64_t memory_bytes, const std::vector<std::w
             // Convert wchar variant → std::string variant.
             size_t len = wcslen(variant);
             std::string v(len, '\0');
-            for (size_t i = 0; i < len; ++i) v[i] = static_cast<char>(variant[i]);
+            for (size_t j = 0; j < len; ++j) v[j] = static_cast<char>(variant[j]);
             return v;
         }
     }
