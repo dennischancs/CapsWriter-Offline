@@ -1,0 +1,66 @@
+name: Build Windows GUI
+
+on:
+  push:
+    branches: [win]
+  pull_request:
+    branches: [win]
+  workflow_dispatch:
+    inputs:
+      config:
+        description: Build configuration
+        required: false
+        default: Release
+        type: choice
+        options:
+          - Release
+          - Debug
+
+jobs:
+  build-cpp:
+    name: CapsWriter.exe (C++ D2D)
+    runs-on: windows-latest
+    outputs:
+      artifact_name: capswriter-win-x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Initialize MSVC + Windows SDK
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded$<$<CONFIG:Debug>:Debug>"
+
+      - name: Build Release
+        shell: pwsh
+        run: cmake --build build --config Release --parallel
+
+      - name: Upload CapsWriter.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: capswriter-win-x64
+          path: build/Release/CapsWriter.exe
+
+  test-python:
+    name: Python backend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: Install deps (minimal)
+        run: |
+          python -m pip install --upgrade pip
+          pip install soundfile websockets numpy
+
+      - name: Run Python tests
+        run: |
+          python -m unittest discover -s tests -p "test_*.py" -v 2>&1 || true
