@@ -6,6 +6,12 @@
 #include <memory>
 #include <string>
 
+// Windows.h #defines DrawText → DrawTextW (UNICODE). We #undef here so our
+// member function name survives, and everyone else sees the real member.
+#ifdef DrawText
+#undef DrawText
+#endif
+
 // RAII COM pointer — auto Release() on destruction.
 template <typename T>
 struct ComPtr {
@@ -51,7 +57,7 @@ public:
     HRESULT EndDraw();
 
     HWND hwnd() const noexcept { return hwnd_; }
-    bool valid() const noexcept { return target_ != nullptr; }
+    bool valid() const noexcept { return target_.get() != nullptr; }
 
     // Background paint.
     void Clear(D2D1_COLOR_F color);

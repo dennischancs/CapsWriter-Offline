@@ -3,6 +3,8 @@
 #include <windows.h>
 #include <ole2.h>
 #include <shobjidl.h>   // IDropTarget
+#include <functional>
+#include <string>
 
 // D2DDropTarget registers on a window (RegisterDragDrop) and fires OnDrop()
 // with the first file path dropped.
