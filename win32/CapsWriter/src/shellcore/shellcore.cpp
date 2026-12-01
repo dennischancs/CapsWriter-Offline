@@ -1,3 +1,10 @@
+#include <string>
+#include <sstream>
+#include <string_view>
+#include <vector>
+#include <optional>
+#include <cstdint>
+
 #include "shellcore/shellcore.h"
 #include "shellcore/progress.h"
 
@@ -16,10 +23,6 @@
 #include <iterator>
 #include <regex>
 #include <set>
-#include <sstream>
-#include <string>
-#include <string_view>
-#include <vector>
 
 // Link with ws2_32 via CMakeLists.
 #pragma comment(lib, "ws2_32.lib")
@@ -507,8 +510,12 @@ bool accepts_model(const std::string& model) {
         "sensevoice", "fun_asr_nano", "qwen_asr", "paraformer",
     };
     if (kIds.count(model)) return true;
-    // Also accept catalog entries with colons.
-    for (auto& [cid, _] : kModelCatalog) {
+    // Also accept catalog entries with colons (convert wchar_t* to std::string).
+    for (int i = 0; i < 11; ++i) {
+        const wchar_t* cid_w = kModelCatalog[i][0];
+        // Convert wchar → narrow (ASCII only for model IDs).
+        std::string cid;
+        while (*cid_w) { cid.push_back(static_cast<char>(*cid_w)); ++cid_w; }
         if (model == cid) return true;
     }
     return false;
