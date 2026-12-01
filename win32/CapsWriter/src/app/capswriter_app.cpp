@@ -9,6 +9,7 @@
 
 #include <shellapi.h>
 #include <shlobj.h>
+#include <commdlg.h>
 #include <filesystem>
 #include <thread>
 #include <chrono>
@@ -22,7 +23,6 @@ CapsWriterApp::CapsWriterApp() = default;
 CapsWriterApp::~CapsWriterApp() = default;
 
 std::wstring CapsWriterApp::ProjectRoot() const {
-    if (!root_dir_.empty()) return root_dir_;
     wchar_t exe_path[MAX_PATH] = {};
     DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
     if (len == 0) return L".";
@@ -33,15 +33,13 @@ std::wstring CapsWriterApp::ProjectRoot() const {
     for (int i = 0; i < 5; ++i) {
         if (fs::exists(cur / L"config_server.py") ||
             fs::exists(cur / L"models")) {
-            root_dir_ = cur.wstring();
-            return root_dir_;
+            return cur.wstring();
         }
         auto prev = cur;
         cur = cur.parent_path();
         if (cur == prev) break;
     }
-    root_dir_ = parent.wstring();
-    return root_dir_;
+    return parent.wstring();
 }
 
 HRESULT CapsWriterApp::Initialize() {
