@@ -2,6 +2,8 @@
 
 #include <windows.h>
 #include <memory>
+#include <string>
+#include <vector>
 
 class MainWindow;
 class TrayController;

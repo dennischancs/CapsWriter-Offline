@@ -9,6 +9,11 @@
 #include <windows.h>
 #include <memory>
 
+// Prevent WinMain macro from colliding with our real WinMainW symbol.
+#ifdef WinMain
+#undef WinMain
+#endif
+
 int WINAPI WinMain(HINSTANCE /*hInst*/,
                    HINSTANCE /*hPrev*/,
                    LPWSTR    /*lpCmd*/,

@@ -1,10 +1,11 @@
 #pragma once
 
 #include <windows.h>
+#include <d2d1.h>
 #include <memory>
+#include "theme/theme.h"
 
 class D2DRenderer;
-class Theme;
 class BatchWindow;
 class SettingsWindow;
 class TrayController;
