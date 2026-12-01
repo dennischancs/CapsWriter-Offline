@@ -28,10 +28,13 @@ jobs:
       - name: Initialize MSVC + Windows SDK
         uses: ilammy/msvc-dev-cmd@v1
 
+      - name: CMake version
+        run: cmake --version
+
       - name: Configure CMake
         shell: pwsh
         run: |
-          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+          cmake -B build -S win32/CapsWriter -G "Visual Studio 18 2026" -A x64 `
             -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded$<$<CONFIG:Debug>:Debug>"
 
       - name: Build Release
