@@ -1,3 +1,8 @@
+// Winsock2 must come before windows.h to avoid WSAStartup macro conflicts.
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
 #include "shellcore/shellcore.h"
 #include "shellcore/progress.h"
 
@@ -15,10 +20,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
 
 // Link with ws2_32 via CMakeLists.
 #pragma comment(lib, "ws2_32.lib")
