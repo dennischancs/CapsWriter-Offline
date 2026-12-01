@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <shellapi.h>
 #include <string>
 
 // Phase 0 — placeholder tray icon. Phase 1 expands to full menu.

@@ -4,6 +4,7 @@
 #include <d2d1.h>
 #include <memory>
 #include "theme/theme.h"
+#include "controls/control.h"
 
 class D2DRenderer;
 class BatchWindow;

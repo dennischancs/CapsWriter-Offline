@@ -7,7 +7,6 @@
 #include "process/process_manager.h"
 #include "shellcore/shellcore.h"
 
-#include <ole32.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <filesystem>

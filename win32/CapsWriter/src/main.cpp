@@ -4,15 +4,16 @@
 //   cmake -B build -G "Visual Studio 17 2022" -A x64
 //   cmake --build build --config Release
 
-#include "app/capswriter_app.h"
-
+// Work around WinMain macro that windows.h defines under UNICODE.
+#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <memory>
-
-// Prevent WinMain macro from colliding with our real WinMainW symbol.
 #ifdef WinMain
 #undef WinMain
 #endif
+
+#include "app/capswriter_app.h"
+
+#include <memory>
 
 int WINAPI WinMain(HINSTANCE /*hInst*/,
                    HINSTANCE /*hPrev*/,

@@ -26,11 +26,9 @@ struct ComPtr {
     ComPtr& operator=(const ComPtr&) = delete;
     ComPtr(ComPtr&& other) noexcept : ptr(other.ptr) { other.ptr = nullptr; }
     ComPtr& operator=(ComPtr&& other) noexcept {
-        if (this != &other) {
-            if (ptr) ptr->Release();
-            ptr = other.ptr;
-            other.ptr = nullptr;
-        }
+        if (ptr) ptr->Release();
+        ptr = other.ptr;
+        other.ptr = nullptr;
         return *this;
     }
 
