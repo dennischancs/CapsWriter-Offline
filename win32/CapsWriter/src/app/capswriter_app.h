@@ -28,6 +28,8 @@ public:
     static constexpr UINT WM_APP_OPEN_LICENSE  = WM_USER + 207;
     static constexpr UINT WM_APP_OPEN_LOG_DIR  = WM_USER + 208;
     static constexpr UINT WM_APP_OPEN_HOTWORDS = WM_USER + 209;
+    static constexpr UINT WM_APP_START_BATCH   = WM_USER + 210;
+    static constexpr UINT WM_APP_STOP_BATCH    = WM_USER + 211;
 
     // Command handlers (called from TrayMenu or button callbacks on the UI thread).
     void OnTrayShowMain();

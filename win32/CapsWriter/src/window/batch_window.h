@@ -46,6 +46,7 @@ public:
     BatchWindow();
 
     void Paint(D2DRenderer& r, const Theme& t) override;
+    void PaintInner(D2DRenderer& r, const Theme& t);
     void Layout();
 
     // Refresh models from disk — fills model_cb.items.

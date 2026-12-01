@@ -3,6 +3,8 @@
 #include "theme/theme.h"
 #include "window/batch_window.h"
 #include "window/settings_window.h"
+
+#include <windowsx.h>
 #include "tray/tray_controller.h"
 #include "ui/drag_drop.h"
 
