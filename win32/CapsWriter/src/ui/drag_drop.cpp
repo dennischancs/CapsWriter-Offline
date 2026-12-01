@@ -1,5 +1,6 @@
 #include "ui/drag_drop.h"
 #include <windowsx.h>
+#include <shellapi.h>
 
 D2DDropTarget::D2DDropTarget(DropCb cb) : on_drop_(std::move(cb)) {}
 
