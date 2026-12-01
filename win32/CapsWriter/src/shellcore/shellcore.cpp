@@ -420,7 +420,7 @@ std::string resolve_auto_variant(uint64_t memory_bytes, const std::vector<std::w
 
     for (int i = 0; i < kOrderSize; ++i) {
         const wchar_t* variant = order[i];
-        auto* folder = qwen_folder_for_id(std::wstring(L"qwen_asr:") + variant);
+        auto* folder = qwen_folder_for_id((std::wstring(L"qwen_asr:") + variant).c_str());
         if (!folder) continue;
         auto it = std::find_if(installed_qwen_folders.begin(), installed_qwen_folders.end(),
             [folder](const std::wstring& f) { return _wcsicmp(f.c_str(), folder) == 0; });

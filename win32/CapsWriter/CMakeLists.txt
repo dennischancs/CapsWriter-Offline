@@ -15,7 +15,7 @@ if(NOT MSVC)
 endif()
 
 # Mirror Pulse compile flags.
-add_compile_options(/utf-8 /permissive- /W4 /EHsc)
+add_compile_options(/utf-8 /W4 /EHsc)
 add_compile_definitions(
     UNICODE _UNICODE
     WIN32_LEAN_AND_MEAN NOMINMAX
