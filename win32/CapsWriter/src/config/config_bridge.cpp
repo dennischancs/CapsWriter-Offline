@@ -3,9 +3,10 @@
 #include <sstream>
 #include <string>
 
-ConfigBridge::ConfigBridge(std::wstring root_dir, std::wstring python_exe)
+ConfigBridge::ConfigBridge(std::wstring root_dir, std::wstring config_exe, bool use_python)
     : root_dir_(std::move(root_dir))
-    , python_exe_(std::move(python_exe)) {}
+    , config_exe_(std::move(config_exe))
+    , use_python_(use_python) {}
 
 ConfigBridge::RunResult ConfigBridge::Run(std::vector<std::wstring> args, const std::string& stdin_data) {
     RunResult result;
@@ -37,8 +38,13 @@ ConfigBridge::RunResult ConfigBridge::Run(std::vector<std::wstring> args, const 
         SetHandleInformation(write_in, HANDLE_FLAG_INHERIT, 0);
     }
 
-    // Command line: "python.exe -m core.tools.config_form <args>..."
-    std::wstring cmd = python_exe_;
+    // Build command line.
+    // python.exe: "python.exe -m core.tools.config_form <args>..."
+    // config_form.exe: "config_form.exe <args>..."
+    std::wstring cmd = config_exe_;
+    if (use_python_) {
+        cmd += L" -m core.tools.config_form";
+    }
     for (auto& a : args) {
         cmd += L" \"" + a + L"\"";
     }
@@ -101,13 +107,14 @@ ConfigBridge::RunResult ConfigBridge::Run(std::vector<std::wstring> args, const 
 }
 
 std::optional<std::string> ConfigBridge::DumpConfig() {
-    auto r = Run({ L"-m", L"core.tools.config_form", L"dump" });
+    std::vector<std::wstring> args = { L"dump" };
+    auto r = Run(args);
     if (r.code != 0) return std::nullopt;
     return r.stdout_text;
 }
 
 bool ConfigBridge::ApplyConfig(const std::string& json_updates) {
-    auto r = Run({ L"-m", L"core.tools.config_form", L"apply" }, json_updates);
+    auto r = Run({ L"apply" }, json_updates);
     return r.code == 0;
 }
 

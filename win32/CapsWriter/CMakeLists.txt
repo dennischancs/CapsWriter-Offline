@@ -11,14 +11,14 @@ if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
 endif()
 
 if(NOT MSVC)
-    message(FATAL_ERROR "CapsWriterGui requires MSVC (Windows SDK / D2D / NT API)")
+    message(FATAL_ERROR "CapsWriterGui requires MSVC (Win32++)")
 endif()
 
-# Mirror Pulse compile flags.
-add_compile_options(/utf-8 /W4 /EHsc)
+# Win32++ needs /EHsc (exceptions) and /GR (RTTI).
+add_compile_options(/utf-8 /W4 /EHsc /GR)
 add_compile_definitions(
     UNICODE _UNICODE
-    WIN32_LEAN_AND_MEAN NOMINMAX
+    NOMINMAX
     _WIN32_WINNT=0x0A00  # Windows 10 minimum
     WINVER=0x0A00
 )
@@ -32,16 +32,10 @@ configure_file(
 
 add_executable(capswriter WIN32
     src/main.cpp
+    src/resource.rc
     src/app/capswriter_app.cpp
 
-    src/renderer/d2d_renderer.cpp
-    src/renderer/text_renderer.cpp
-
-    src/theme/theme.cpp
-
-    src/window/main_window.cpp
-    src/window/batch_window.cpp
-    src/window/settings_window.cpp
+    src/window/main_frame.cpp
 
     src/tray/tray_controller.cpp
     src/tray/tray_menu.cpp
@@ -51,37 +45,24 @@ add_executable(capswriter WIN32
     src/shellcore/shellcore.cpp
     src/shellcore/progress.cpp
 
-    src/controls/control.cpp
-    src/controls/button.cpp
-    src/controls/edit.cpp
-    src/controls/checkbox.cpp
-    src/controls/combobox.cpp
-    src/controls/tabview.cpp
-    src/controls/progress_bar.cpp
-    src/controls/log_view.cpp
-
-    src/ui/drag_drop.cpp
-
     src/config/config_bridge.cpp
 )
 
 target_include_directories(capswriter PRIVATE
     ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/third_party/Win32xx/include
     ${CMAKE_BINARY_DIR}/generated
 )
 
-# Windows SDK libraries for D2D / DWrite / tray / drag-drop / shell.
+# Windows SDK libraries — COMctl32 is required by Win32++ for common controls.
 target_link_libraries(capswriter PRIVATE
-    d2d1          # Direct2D
-    dwrite        # DirectWrite
-    windowscodecs # WIC (Windows Imaging Component)
-    shcore        # DPI awareness
-    shell32       # Shell_NotifyIconW, ShellExecuteW, IDropTarget
-    ole32         # COM (IDropTarget, CoInitializeEx)
+    Comctl32      # Common Controls (tab, list, progress, button, edit, etc.)
+    shell32       # Shell_NotifyIconW, ShellExecuteW
+    ole32         # COM (ShellExecuteW etc.) — Win32++ CWinApp already calls OleInitialize
     user32        # Window manager
-    gdi32         # GDI (fallback, icon creation)
-    oleaut32      # BSTR variants (placeholder)
+    gdi32         # GDI
     ws2_32        # Winsock (tcpPortOpen probe)
+    shlwapi       # Path helpers
 )
 
 # DPI awareness manifest — embed into the .exe so CreateWindowExW gets correct DPI.

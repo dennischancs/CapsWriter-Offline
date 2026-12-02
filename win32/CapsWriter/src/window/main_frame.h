@@ -1,0 +1,92 @@
+#pragma once
+
+// MainFrame — top-level CFrame with native Win32++ controls.
+// Uses CTab (not CTabCtrl), CListView (not CListCtrl), CProgressBar (not CProgressCtrl).
+
+#include "wxx_frame.h"
+#include "wxx_stdcontrols.h"   // CButton, CEdit, CStatic
+#include "wxx_controls.h"      // CComboBox, CProgressBar
+#include "wxx_tab.h"           // CTab
+#include "wxx_listview.h"      // CListView
+
+// Need Lamp enum and message constants from capswriter_app.h.
+#include "app/capswriter_app.h"
+
+// ---------------------------------------------------------------------------
+// CMainFrame
+// ---------------------------------------------------------------------------
+class CMainFrame : public Win32xx::CFrame {
+public:
+    CMainFrame();
+    virtual ~CMainFrame() override = default;
+
+    // Win32++ overrides.
+    virtual int OnCreate(CREATESTRUCT& cs) override;
+    virtual void OnClose() override;
+    virtual BOOL OnCommand(WPARAM wparam, LPARAM lparam) override;
+    virtual LRESULT OnSize(UINT msg, WPARAM wparam, LPARAM lparam) override;
+    virtual LRESULT OnMessageReflect(UINT msg, WPARAM wparam, LPARAM lparam) override;
+    virtual LRESULT WndProc(UINT msg, WPARAM wparam, LPARAM lparam) override;
+
+    // Lamp color set from UI thread.
+    void SetLamp(Lamp color);
+
+private:
+    // Layout helpers.
+    void CreateBatchPage();
+    void CreateSettingsPage();
+    void DoLayout();
+    void LayoutBatchPage();
+
+    // Message handlers.
+    LRESULT HandleTrayMessage(WPARAM wparam, LPARAM lparam);
+    void HandleAppMessage(UINT msg, WPARAM wparam, LPARAM lparam);
+    void AppendLogLine(const std::string& line);
+    void UpdateProgressFromLog(const std::string& line);
+    void RefreshModelComboBox();
+    void UpdateButtonStates(bool running);
+
+    // Tray menu popup.
+    void ShowTrayMenu();
+
+    // Lamp state.
+    Lamp lamp_ = Lamp::Yellow;
+    COLORREF lamp_color_ = RGB(230, 180, 20);
+
+    // ---- Native Win32++ controls (all owned by MainFrame) ----
+    Win32xx::CTab          tab_;
+    Win32xx::CEdit         path_edit_;
+    Win32xx::CButton       browse_btn_;
+    Win32xx::CButton       model_refresh_btn_;
+    Win32xx::CComboBox     model_cb_;
+    Win32xx::CComboBox     log_level_cb_;
+    Win32xx::CButton       recursive_cb_;
+    Win32xx::CButton       force_cb_;
+    Win32xx::CButton       split_cb_;
+    Win32xx::CButton       hidden_cb_;
+    Win32xx::CButton       start_server_cb_;
+    Win32xx::CButton       stop_server_cb_;
+    Win32xx::CButton       start_btn_;
+    Win32xx::CButton       stop_btn_;
+    Win32xx::CProgressBar  progress_bar_;
+    Win32xx::CStatic       header_text_;
+    Win32xx::CStatic       lamp_static_;
+    Win32xx::CListView     log_view_;
+    Win32xx::CStatic       settings_placeholder_;
+
+    // Row layout constants.
+    static constexpr int kMargin = 10;
+    static constexpr int kRowH = 28;
+    static constexpr int kColGap = 8;
+
+    // Command IDs for buttons.
+    static constexpr int IDC_BROWSE        = 1001;
+    static constexpr int IDC_REFRESH_MODEL = 1002;
+    static constexpr int IDC_START         = 1003;
+    static constexpr int IDC_STOP          = 1004;
+
+    // Model state.
+    int current_model_index_ = 0;
+    int batch_total_ = 0;
+    int batch_current_ = 0;
+};

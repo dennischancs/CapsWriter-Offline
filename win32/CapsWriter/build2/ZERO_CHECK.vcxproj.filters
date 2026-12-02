@@ -1,0 +1,13 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="18.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <CustomBuild Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\build2\CMakeFiles\3c993119ea4022b4841e74d6028aeeff\generate.stamp.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="CMake Rules">
+      <UniqueIdentifier>{235478BF-B4EE-317D-B560-825AA22B5A61}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>

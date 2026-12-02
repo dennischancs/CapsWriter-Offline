@@ -1,0 +1,12 @@
+// resource.rc — minimal resources for Win32++ CFrame.
+
+#include <windows.h>
+#include <commctrl.h>
+#include "resource.h"
+
+// Window title string — required by SetTitle(LoadString(IDW_MAIN)).
+STRINGTABLE
+BEGIN
+    IDW_MAIN  "CapsWriter"
+    IDW_READY "Ready"
+END

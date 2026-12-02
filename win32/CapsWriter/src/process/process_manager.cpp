@@ -1,6 +1,81 @@
 #include "process/process_manager.h"
 #include <sstream>
 #include <string>
+#include <tlhelp32.h>
+#include <algorithm>
+#include <unordered_map>
+#include <cwctype>
+
+namespace {
+
+// Recursively collect all descendant PIDs of `root_pid` via CreateToolhelp32Snapshot.
+// Returns pids whose parent chain eventually leads back to root_pid.
+// Also filters out processes whose exe name contains "start_server" (case-insensitive).
+// Swift equivalent: ShellCore.transcriptionStopPids + keepsServerProcess.
+std::vector<DWORD> collect_descendant_pids(DWORD root_pid) {
+    std::vector<PROCESSENTRY32W> all;
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnap == INVALID_HANDLE_VALUE) return {};
+
+    PROCESSENTRY32W pe = {};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(hSnap, &pe)) {
+        do {
+            all.push_back(pe);
+        } while (Process32NextW(hSnap, &pe));
+    }
+    CloseHandle(hSnap);
+
+    // Build lookup: pid → parent_pid.
+    std::unordered_map<DWORD, DWORD> parent_of;
+    std::unordered_map<DWORD, std::wstring> exe_name_of;
+    for (auto& e : all) {
+        parent_of[e.th32ProcessID] = e.th32ParentProcessID;
+        exe_name_of[e.th32ProcessID] = e.szExeFile;
+    }
+
+    // Walk chain up from each pid; if we reach root_pid → descendant.
+    auto is_descendant = [&](DWORD pid) -> bool {
+        DWORD cur = pid;
+        int guard = 0;
+        while (cur != 0 && guard++ < 100) {
+            if (cur == root_pid) return true;
+            auto it = parent_of.find(cur);
+            if (it == parent_of.end()) return false;
+            cur = it->second;
+        }
+        return false;
+    };
+
+    auto is_start_server = [&](DWORD pid) -> bool {
+        auto it = exe_name_of.find(pid);
+        if (it == exe_name_of.end()) return false;
+        std::wstring name = it->second;
+        std::transform(name.begin(), name.end(), name.begin(),
+            [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+        return name.find(L"start_server") != std::wstring::npos;
+    };
+
+    std::vector<DWORD> result;
+    for (auto& [pid, pp] : parent_of) {
+        if (pid == root_pid) continue;  // skip root itself (we have h_process_ for that)
+        if (is_descendant(pid) && !is_start_server(pid)) {
+            result.push_back(pid);
+        }
+    }
+    return result;
+}
+
+// Terminate a pid without requiring PROCESS_QUERY_LIMITED_INFORMATION + PROCESS_TERMINATE.
+// Ignores access errors — best effort.
+void terminate_pid(DWORD pid, UINT exit_code = 1) {
+    HANDLE h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return;
+    TerminateProcess(h, exit_code);
+    CloseHandle(h);
+}
+
+} // namespace
 
 ProcessManager::ProcessManager() = default;
 
@@ -135,25 +210,39 @@ void ProcessManager::WaitThread() {
 bool ProcessManager::Stop(int timeout_ms) {
     if (!h_process_ || !running_.load()) return true;
 
-    // CTRL_BREAK_EVENT requires child to be in the same console group —
-    // but we used CREATE_NO_WINDOW which detaches the console. That
-    // means GenerateConsoleCtrlEvent won't work. Fall back to force-kill
-    // after timeout.
-    //
-    // In Phase 1 we may re-enable CREATE_NEW_CONSOLE for prepare only.
+    // Swift BatchModel.stop() flow translated to Windows:
+    //   1. GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT) — graceful signal.
+    //      Note: our child is CREATE_NO_WINDOW (detached console), so
+    //      this only works if Python's parent-process signal forwarding
+    //      chain delivers it. We try anyway.
+    //   2. Wait up to `timeout_ms` for natural exit.
+    //   3. Timeout → CreateToolhelp32Snapshot traverse descendants,
+    //      filter out start_server.exe, TerminateProcess the rest.
+    //      Finally TerminateProcess root too.
+    GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid_);
+
     if (pipe_thread_.joinable()) pipe_thread_.join();
 
     // Poll WaitForSingleObject up to `timeout_ms`.
     DWORD waited = WaitForSingleObject(h_process_, timeout_ms);
     if (waited == WAIT_OBJECT_0) return true;
 
-    // Timeout → force-kill.
+    // Timeout → force-kill the whole process tree except start_server.
+    auto descendants = collect_descendant_pids(static_cast<DWORD>(pid_));
+    for (DWORD child_pid : descendants) {
+        terminate_pid(child_pid, 1);
+    }
     TerminateProcess(h_process_, 1);
     return false;
 }
 
 void ProcessManager::Kill() {
     if (h_process_) TerminateProcess(h_process_, 1);
+    // Also kill descendants immediately — best effort.
+    auto descendants = collect_descendant_pids(static_cast<DWORD>(pid_));
+    for (DWORD child_pid : descendants) {
+        terminate_pid(child_pid, 1);
+    }
     if (pipe_thread_.joinable()) pipe_thread_.join();
 }
 

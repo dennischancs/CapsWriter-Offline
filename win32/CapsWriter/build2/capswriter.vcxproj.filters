@@ -1,0 +1,82 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="18.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\main.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\app\capswriter_app.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\renderer\d2d_renderer.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\renderer\text_renderer.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\theme\theme.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\window\main_window.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\window\batch_window.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\window\settings_window.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\tray\tray_controller.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\tray\tray_menu.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\process\process_manager.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\shellcore\shellcore.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\shellcore\progress.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\controls\control.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\controls\button.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\controls\edit.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\controls\checkbox.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\controls\combobox.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\controls\tabview.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\controls\progress_bar.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\controls\log_view.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\ui\drag_drop.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\src\config\config_bridge.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <CustomBuild Include="D:\Users\dennis\Documents\GitHub\CapsWriter-Offline\win32\CapsWriter\CMakeLists.txt" />
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="Source Files">
+      <UniqueIdentifier>{0340EC93-90DA-3976-B17B-39BEBF1470CD}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>

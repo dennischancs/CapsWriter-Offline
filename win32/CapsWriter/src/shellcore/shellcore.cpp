@@ -23,6 +23,7 @@
 #include <iterator>
 #include <regex>
 #include <set>
+#include <cwctype>
 
 // Link with ws2_32 via CMakeLists.
 #pragma comment(lib, "ws2_32.lib")
@@ -304,46 +305,91 @@ const wchar_t* qwen_folder_for_id(const wchar_t* id) {
 std::vector<ModelEntry> installed_model_choices(std::wstring_view root) {
     std::vector<ModelEntry> result;
     fs::path base(root);
-    fs::path mlx_dir = base / L"models" / L"mlx";
 
-    // sensevoice (mlx/SenseVoiceSmall).
-    if (directory_has_weights(mlx_dir, L"SenseVoiceSmall")) {
-        result.push_back({ L"sensevoice", L"SenseVoice Small" });
-    }
-    // fun_asr_nano (mlx/Fun-ASR-Nano-2512).
-    if (directory_has_weights(mlx_dir, L"Fun-ASR-Nano-2512")) {
-        result.push_back({ L"fun_asr_nano", L"Fun-ASR Nano" });
-    }
-    // qwen variants — iterate all, filter by id we know.
-    static const wchar_t* kQwenIds[] = {
-        L"qwen_asr:1.7b", L"qwen_asr:1.7b-6bit", L"qwen_asr:1.7b-4bit", L"qwen_asr:1.7b-mxfp4",
-        L"qwen_asr:0.6b", L"qwen_asr:0.6b-6bit", L"qwen_asr:0.6b-4bit", L"qwen_asr:0.6b-mxfp4",
+    // Collect all directories under models/ (and models/mlx/ for macOS layout)
+    // that contain weight files — we'll match them to known IDs by name substring.
+    std::vector<fs::path> candidate_dirs;
+    auto scan_dirs = [&](const fs::path& p) {
+        std::error_code ec;
+        if (!fs::is_directory(p, ec)) return;
+        for (auto& entry : fs::directory_iterator(p, ec)) {
+            if (entry.is_directory(ec)) {
+                if (has_weights_in(entry.path())) candidate_dirs.push_back(entry.path());
+            }
+        }
     };
-    for (auto& id : kQwenIds) {
-        auto* folder = qwen_folder_for_id(id);
-        if (folder && directory_has_weights(mlx_dir, folder)) {
-            // Find label in catalog.
-            for (auto& [cid, label] : kModelCatalog) {
-                if (_wcsicmp(id, cid) == 0) {
-                    result.push_back({ id, label });
+    // Windows packaged layout: models/<name>/...
+    scan_dirs(base / L"models");
+    // macOS layout: models/mlx/<name>/...
+    scan_dirs(base / L"models" / L"mlx");
+
+    // Also scan nested once more to catch any model we missed.
+    std::error_code ec2;
+    for (auto& entry : fs::directory_iterator(base / L"models", ec2)) {
+        if (entry.is_directory(ec2) && has_weights_in(entry.path())) {
+            candidate_dirs.push_back(entry.path());
+        }
+    }
+
+    // Deduplicate.
+    std::sort(candidate_dirs.begin(), candidate_dirs.end());
+    candidate_dirs.erase(std::unique(candidate_dirs.begin(), candidate_dirs.end()), candidate_dirs.end());
+
+    // Match each candidate dir to a known model ID.
+    auto to_lower = [](std::wstring s) {
+        std::transform(s.begin(), s.end(), s.begin(),
+            [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+        return s;
+    };
+
+    for (auto& dir : candidate_dirs) {
+        std::wstring name = to_lower(dir.filename().wstring());
+
+        // SenseVoice variants — matches any dir containing "sensevoice".
+        if (name.find(L"sensevoice") != std::wstring::npos) {
+            result.push_back({ L"sensevoice", L"SenseVoice Small" });
+            continue;
+        }
+        // Fun-ASR variants.
+        if (name.find(L"fun-asr") != std::wstring::npos || name.find(L"fun_asr") != std::wstring::npos) {
+            result.push_back({ L"fun_asr_nano", L"Fun-ASR Nano" });
+            continue;
+        }
+        // Paraformer.
+        if (name.find(L"paraformer") != std::wstring::npos) {
+            result.push_back({ L"paraformer", L"Paraformer" });
+            continue;
+        }
+        // Qwen3-ASR variants — matches dir containing "qwen3-asr" or "qwen_asr".
+        if (name.find(L"qwen3-asr") != std::wstring::npos || name.find(L"qwen_asr") != std::wstring::npos) {
+            // Try to determine variant from folder name.
+            std::wstring variant = L"1.7b";  // default
+            if (name.find(L"0.6") != std::wstring::npos) variant = L"0.6b";
+            if (name.find(L"4bit") != std::wstring::npos) variant += L"-4bit";
+            else if (name.find(L"6bit") != std::wstring::npos) variant += L"-6bit";
+            else if (name.find(L"mxfp4") != std::wstring::npos) variant += L"-mxfp4";
+
+            std::wstring id = L"qwen_asr:" + variant;
+            // Find display label.
+            std::wstring label = L"Qwen3-ASR";
+            for (int i = 0; i < 11; ++i) {
+                if (_wcsicmp(id.c_str(), kModelCatalog[i][0]) == 0) {
+                    label = kModelCatalog[i][1];
                     break;
                 }
             }
+            result.push_back({ id, label });
+            continue;
         }
-    }
-    // paraformer (models/Paraformer).
-    if (directory_has_weights(base / L"models", L"Paraformer")) {
-        result.push_back({ L"paraformer", L"Paraformer" });
     }
 
-    // If nothing found yet, fall back to ONNX/GGUF engine detection (Windows side).
-    if (result.empty()) {
-        // Quick probe: models/SenseVoiceSmall OR models/Fun-ASR-Nano/...
-        if (has_weights_in(base / L"models" / L"SenseVoiceSmall")) {
-            result.push_back({ L"sensevoice", L"SenseVoice Small" });
-        }
+    // Deduplicate results by id.
+    std::set<std::wstring> seen;
+    std::vector<ModelEntry> deduped;
+    for (auto& e : result) {
+        if (seen.insert(e.id).second) deduped.push_back(std::move(e));
     }
-    return result;
+    return deduped;
 }
 
 // ---------------------------------------------------------------------------

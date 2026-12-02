@@ -1,19 +1,18 @@
 #include "app/capswriter_app.h"
-#include "window/main_window.h"
-#include "window/batch_window.h"
-#include "window/settings_window.h"
+#include "shellcore/shellcore.h"
+#include "process/process_manager.h"
 #include "tray/tray_controller.h"
 #include "tray/tray_menu.h"
-#include "process/process_manager.h"
-#include "shellcore/shellcore.h"
 
 #include <shellapi.h>
 #include <shlobj.h>
-#include <commdlg.h>
 #include <filesystem>
 #include <thread>
 #include <chrono>
 #include <sstream>
+#include <fstream>
+#include <algorithm>
+#include <regex>
 
 namespace fs = std::filesystem;
 
@@ -22,13 +21,43 @@ static constexpr uint16_t kDefaultPort = 6016;
 CapsWriterApp::CapsWriterApp() = default;
 CapsWriterApp::~CapsWriterApp() = default;
 
+// ---------------------------------------------------------------------------
+// Tray
+// ---------------------------------------------------------------------------
+
+void CapsWriterApp::AttachTray(HWND owner_hwnd) {
+    tray_ = std::make_unique<TrayController>();
+    tray_->Create(owner_hwnd);
+}
+
+void CapsWriterApp::DetachTray() {
+    tray_.reset();
+}
+
+// ---------------------------------------------------------------------------
+// Tool path resolution
+// ---------------------------------------------------------------------------
+
+std::wstring CapsWriterApp::ParseCommandLineRoot() {
+    int argc = 0;
+    wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::wstring result;
+    for (int i = 1; i < argc; ++i) {
+        if (_wcsicmp(argv[i], L"--root") == 0 && i + 1 < argc) {
+            result = argv[i + 1];
+            break;
+        }
+    }
+    LocalFree(argv);
+    return result;
+}
+
 std::wstring CapsWriterApp::ProjectRoot() const {
     wchar_t exe_path[MAX_PATH] = {};
     DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
     if (len == 0) return L".";
     fs::path p(exe_path);
     auto parent = p.parent_path();
-    // Walk up until we find config_server.py or models/ directory.
     fs::path cur = parent;
     for (int i = 0; i < 5; ++i) {
         if (fs::exists(cur / L"config_server.py") ||
@@ -42,151 +71,49 @@ std::wstring CapsWriterApp::ProjectRoot() const {
     return parent.wstring();
 }
 
-HRESULT CapsWriterApp::Initialize() {
-    // COM for Shell_NotifyIconW / ShellExecuteW.
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return hr;
+void CapsWriterApp::ResolveToolPaths() {
+    ToolPaths tp;
 
-    main_window_ = std::make_unique<MainWindow>();
-    if (!main_window_->Create()) {
-        CoUninitialize();
-        return E_FAIL;
-    }
-
-    tray_ = std::make_unique<TrayController>();
-    tray_->Create(main_window_->hwnd());
-
-    // Root dir detection.
-    root_dir_ = ProjectRoot();
-
-    // Refresh models on startup.
-    RefreshModels();
-
-    // Wire up button callbacks.
-    if (auto* batch = main_window_->batch()) {
-        batch->start_btn.on_click = [this] { StartBatch(); };
-        batch->stop_btn.on_click  = [this] { StopBatch(); };
-        batch->browse_btn.on_click = [this, batch] {
-            // Open file dialog via GetOpenFileNameW or ShellBrowseForFolderW.
-            OPENFILENAMEW ofn = {};
-            wchar_t szFile[MAX_PATH] = {};
-            ofn.lStructSize = sizeof(ofn);
-            ofn.hwndOwner = main_window_->hwnd();
-            ofn.lpstrFile = szFile;
-            ofn.nMaxFile = MAX_PATH;
-            ofn.Flags = OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
-            ofn.lpstrTitle = L"选择视频文件或文件夹";
-            if (GetOpenFileNameW(&ofn)) {
-                batch->path_edit.text = szFile;
-                batch->path_edit.caret_pos = batch->path_edit.text.size();
-                InvalidateRect(main_window_->hwnd(), nullptr, FALSE);
-            }
-        };
-    }
-
-    running_ = true;
-    return S_OK;
-}
-
-void CapsWriterApp::Shutdown() {
-    // Kill any running processes.
-    if (server_proc_)   { server_proc_->Stop(2000); server_proc_.reset(); }
-    if (batch_proc_)    { batch_proc_->Stop(2000); batch_proc_.reset(); }
-
-    tray_.reset();
-    if (main_window_) main_window_->Destroy();
-    CoUninitialize();
-    running_ = false;
-}
-
-int CapsWriterApp::Run(int n_cmd_show) {
-    HRESULT hr = Initialize();
-    if (FAILED(hr)) return -1;
-
-    main_window_->Show(n_cmd_show);
-
-    int exit_code = MessageLoop();
-
-    Shutdown();
-    return exit_code;
-}
-
-int CapsWriterApp::MessageLoop() {
-    MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
-        if (msg.message == WM_QUIT) break;
-
-        // Tray callback — from tray icon click.
-        if (tray_ && msg.message == tray_->callback_message()) {
-            OnTrayMessage(msg.wParam, msg.lParam);
-            continue;
-        }
-
-        // App-level post messages (from worker threads).
-        if (msg.message >= WM_USER + 200 && msg.message <= WM_USER + 250) {
-            HandleAppMessage(msg.message, msg.wParam, msg.lParam);
-            continue;
-        }
-
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-    return static_cast<int>(msg.wParam);
-}
-
-// ---------------------------------------------------------------------------
-// Tray command handlers
-// ---------------------------------------------------------------------------
-
-LRESULT CapsWriterApp::OnTrayMessage(WPARAM wparam, LPARAM lparam) {
-    UINT event = LOWORD(lparam);
-
-    if (event == WM_RBUTTONUP) {
-        TrayMenu menu;
-        int id = menu.Show(main_window_ ? main_window_->hwnd() : nullptr,
-                          main_window_ ? main_window_->hwnd() : nullptr);
-        switch (id) {
-        case TrayMenu::kShowMain:   OnTrayShowMain(); break;
-        case TrayMenu::kAbout:      OnOpenLicense(); break;
-        case TrayMenu::kOpenLogs:   OnTrayOpenLogDir(); break;
-        case TrayMenu::kOpenHotwords: OnTrayOpenHotwords(); break;
-        case TrayMenu::kQuit:       OnTrayQuit(); break;
-        }
-    } else if (event == WM_LBUTTONUP) {
-        OnTrayShowMain();
-    }
-    return 0;
-}
-
-void CapsWriterApp::OnTrayShowMain() {
-    if (!main_window_) return;
-    if (main_window_->IsVisible()) {
-        main_window_->Hide();
+    std::wstring explicit_root = ParseCommandLineRoot();
+    if (!explicit_root.empty()) {
+        fs::path p(explicit_root);
+        tp.root_dir = p.wstring();
     } else {
-        main_window_->Show(SW_RESTORE);
-        SetForegroundWindow(main_window_->hwnd());
+        tp.root_dir = ProjectRoot();
     }
-}
 
-void CapsWriterApp::OnTrayOpenLogDir() {
-    std::wstring logs_path = root_dir_ + L"\\logs";
-    ShellExecuteW(nullptr, L"open", logs_path.c_str(), nullptr, nullptr, SW_SHOW);
-}
+    fs::path root(tp.root_dir);
 
-void CapsWriterApp::OnTrayOpenHotwords() {
-    std::wstring hot_path = root_dir_ + L"\\hot.txt";
-    ShellExecuteW(nullptr, L"open", hot_path.c_str(), nullptr, nullptr, SW_SHOW);
-}
+    auto try_exe = [&](const wchar_t* filename, std::wstring& out_exe) -> bool {
+        fs::path candidate = root / filename;
+        if (fs::exists(candidate)) {
+            out_exe = candidate.wstring();
+            return true;
+        }
+        fs::path parent_candidate = root.parent_path() / filename;
+        if (fs::exists(parent_candidate)) {
+            out_exe = parent_candidate.wstring();
+            return true;
+        }
+        return false;
+    };
 
-void CapsWriterApp::OnTrayQuit() {
-    // Force quit.
-    running_ = false;
-    PostQuitMessage(0);
-}
+    if (!try_exe(L"start_server.exe", tp.server_exe)) {
+        tp.server_exe = L"python.exe";
+        tp.use_python_for_server = true;
+    }
 
-void CapsWriterApp::OnOpenLicense() {
-    std::wstring license = root_dir_ + L"\\LICENSE";
-    ShellExecuteW(nullptr, L"open", license.c_str(), nullptr, nullptr, SW_SHOW);
+    if (!try_exe(L"batch_transcribe.exe", tp.batch_exe)) {
+        tp.batch_exe = L"python.exe";
+        tp.use_python_for_batch = true;
+    }
+
+    if (!try_exe(L"config_form.exe", tp.config_exe)) {
+        tp.config_exe = L"python.exe";
+        tp.use_python_for_config = true;
+    }
+
+    paths_ = tp;
 }
 
 // ---------------------------------------------------------------------------
@@ -194,147 +121,120 @@ void CapsWriterApp::OnOpenLicense() {
 // ---------------------------------------------------------------------------
 
 void CapsWriterApp::RefreshModels() {
-    if (!main_window_ || !main_window_->batch()) return;
-    main_window_->batch()->RefreshModels(root_dir_);
-    InvalidateRect(main_window_->hwnd(), nullptr, FALSE);
+    auto models = installed_model_choices(paths_.root_dir);
+    current_models.clear();
+    for (auto& m : models) {
+        current_models.push_back({m.id, m.label});
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Start / Stop batch transcription
+// Helper to PostMessage to MainFrame (if available)
+// ---------------------------------------------------------------------------
+#define POST_MSG(msg, wp, lp) \
+    if (msg_target_) { PostMessageW(msg_target_, msg, wp, lp); }
+
+// ---------------------------------------------------------------------------
+// Start server subprocess
 // ---------------------------------------------------------------------------
 
-void CapsWriterApp::StartBatch() {
-    if (!main_window_ || !main_window_->batch()) return;
-    auto* batch = main_window_->batch();
-
-    // Validate path.
-    std::wstring target = batch->path_edit.text;
-    if (target.empty()) {
-        MessageBoxW(main_window_->hwnd(),
-            L"请先选择视频文件夹或文件。",
-            L"CapsWriter", MB_OK | MB_ICONWARNING);
-        return;
+ProcessManager* CapsWriterApp::StartServerProcess() {
+    server_proc_ = std::make_unique<ProcessManager>();
+    ProcessConfig spcfg;
+    spcfg.exe = paths_.server_exe;
+    spcfg.working_dir = paths_.root_dir;
+    if (paths_.use_python_for_server) {
+        spcfg.args = { L"-u", L"start_server.py" };
     }
+    // exe variant — PyInstaller may accept no args, reads config_server.py.
 
-    // Get model choice.
-    std::string model_wstr;
-    for (auto& m : batch->model_cb.items) {
-        if (m.id == batch->model_cb.current_id) {
-            std::string id;
-            for (wchar_t c : m.id) id.push_back(static_cast<char>(c));
-            model_wstr = id;
-            break;
-        }
+    if (!server_proc_->Start(spcfg,
+        // on_line — PostMessage to UI thread
+        [this](std::string line) {
+            auto* s = new std::string(std::move(line));
+            POST_MSG(WM_APP_LOG, reinterpret_cast<WPARAM>(s), 0);
+        },
+        // on_exit — signal lamp
+        [this](int code) {
+            POST_MSG(WM_APP_EXIT, 0, static_cast<LPARAM>(code));
+        })) {
+        server_proc_.reset();
+        return nullptr;
     }
-    if (model_wstr.empty()) model_wstr = "sensevoice";
+    return server_proc_.get();
+}
 
-    // Step 1 — maybe start server.
+// ---------------------------------------------------------------------------
+// StartBatch
+// ---------------------------------------------------------------------------
+
+void CapsWriterApp::StartBatch(const std::wstring& target,
+                                const std::string& model_id,
+                                bool recursive, bool split_long, bool force,
+                                bool hidden, bool start_server, bool stop_server) {
+    // Step 1 — maybe start server first.
     bool port_open = is_port_open(kDefaultPort);
-    if (batch->start_server_cb.checked && !port_open) {
-        batch->SetLamp(Lamp::Yellow);
-        batch->progress_text = L"准备服务端...";
-        InvalidateRect(main_window_->hwnd(), nullptr, FALSE);
+    if (start_server && !port_open) {
+        POST_MSG(WM_APP_LAMP, static_cast<WPARAM>(2/*Yellow*/), 0);
 
-        // Run start_server.py / start_server.exe.
-        server_proc_ = std::make_unique<ProcessManager>();
-        ProcessConfig spcfg;
-        spcfg.exe = L"python.exe";
-        spcfg.working_dir = root_dir_;
-        spcfg.args = { L"-u", L"start_server.py" };  // -u unbuffered so we see logs
-
-        bool started = server_proc_->Start(spcfg,
-            // on_line — PostMessage to UI thread
-            [hwnd = main_window_->hwnd()](std::string line) {
-                // Allocate string on heap; PostMessage owns it.
-                auto* s = new std::string(std::move(line));
-                PostMessageW(hwnd, WM_APP_LOG,
-                             reinterpret_cast<WPARAM>(s), 0);
-            },
-            // on_exit — signal lamp
-            [hwnd = main_window_->hwnd()](int code) {
-                PostMessageW(hwnd, WM_APP_EXIT, 0, static_cast<LPARAM>(code));
-            });
-
-        if (!started) {
-            server_proc_.reset();
-            MessageBoxW(main_window_->hwnd(),
-                L"启动 start_server.py 失败。",
-                L"CapsWriter", MB_OK | MB_ICONERROR);
-            batch->SetLamp(Lamp::Red);
-            batch->progress_text = L"启动失败";
-            InvalidateRect(main_window_->hwnd(), nullptr, FALSE);
+        if (!StartServerProcess()) {
+            POST_MSG(WM_APP_LAMP, static_cast<WPARAM>(1/*Red*/), 0);
             return;
         }
 
-        // Wait up to 180s for prepare.
-        batch->header_text = L"正在等待服务端就绪...";
-        InvalidateRect(main_window_->hwnd(), nullptr, FALSE);
-
-        // Wait in background thread — post result back.
-        std::thread([this, hwnd = main_window_->hwnd(), target, model_wstr] {
+        // Wait for port on detach thread, then post StartBatch.
+        std::thread([this, target, model_id, recursive, split_long, force, hidden, stop_server] {
             if (WaitForPort(kDefaultPort, 180000)) {
-                // Server ready — now launch batch.
-                PostMessageW(hwnd, WM_APP_LAMP, static_cast<WPARAM>(3/*Green*/), 0);
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                // Launch batch immediately — on UI thread via PostMessage WM_APP_START_BATCH.
-                (void)target; (void)model_wstr;
-                // Instead of PostMessage which we don't have, call StartBatch's core logic
-                // directly — but StartBatch would re-call Prepare. Keep simple: batch only.
-                PostMessageW(hwnd, WM_APP_START_BATCH, 0, 0);
+                POST_MSG(WM_APP_LAMP, static_cast<WPARAM>(3/*Green*/), 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                POST_MSG(WM_APP_START_BATCH, 0,
+                    reinterpret_cast<LPARAM>(new std::tuple<std::wstring,std::string,bool,bool,bool,bool,bool,bool>(
+                        target, model_id, recursive, split_long, force, hidden, true, stop_server)));
             } else {
-                PostMessageW(hwnd, WM_APP_LAMP, static_cast<WPARAM>(1/*Yellow*/), 0);
+                POST_MSG(WM_APP_LAMP, static_cast<WPARAM>(2/*Yellow*/), 0);
             }
         }).detach();
         return;
     }
 
-    // Step 2 — Run batch directly.
-    batch->start_btn.enabled = false;
-    batch->stop_btn.enabled  = true;
-    batch->SetLamp(Lamp::Green);
-    batch->progress_text = L"运行中";
-    InvalidateRect(main_window_->hwnd(), nullptr, FALSE);
+    // Step 2 — Run batch directly (or deferred by WM_APP_START_BATCH above).
+    // Note: if start_server was requested but port is already open, fall through here.
+    // If deferred, we don't reach this point.
+    {
+        POST_MSG(WM_APP_LAMP, static_cast<WPARAM>(3/*Green*/), 0);
 
-    // Build batch args.
-    ProcessConfig bcfg;
-    bcfg.exe = L"python.exe";
-    bcfg.working_dir = root_dir_;
-    bcfg.args = { L"-u", L"batch_transcribe.py" };
+        batch_proc_ = std::make_unique<ProcessManager>();
+        ProcessConfig bcfg;
+        bcfg.exe = paths_.batch_exe;
+        bcfg.working_dir = paths_.root_dir;
+        if (paths_.use_python_for_batch) {
+            bcfg.args = { L"-u", L"batch_transcribe.py" };
+        } else {
+            bcfg.args = {};
+        }
+        bcfg.args.push_back(target);
 
-    // Append args.
-    bcfg.args.push_back(target);
+        if (!recursive) bcfg.args.push_back(L"--no-recursive");
+        if (!split_long) bcfg.args.push_back(L"--no-long-fallback");
+        if (force)     bcfg.args.push_back(L"--force");
+        if (hidden)    bcfg.args.push_back(L"--hidden");
+        if (!start_server) bcfg.args.push_back(L"--no-start-server");
+        if (stop_server) bcfg.args.push_back(L"--stop-server");
 
-    // model id needs conversion to narrow... actually start_server.py accepts model flag.
-    // batch_transcribe.py already auto-reads config_server.py model setting.
-    // We don't need to pass --model — server config handles that.
-
-    if (!batch->recursive_cb.checked) bcfg.args.push_back(L"--no-recursive");
-    if (!batch->split_long_cb.checked) bcfg.args.push_back(L"--no-long-fallback");
-    if (batch->force_cb.checked)     bcfg.args.push_back(L"--force");
-    if (batch->hidden_cb.checked)    bcfg.args.push_back(L"--hidden");
-    if (batch->stop_server_cb.checked) bcfg.args.push_back(L"--stop-server");
-
-    batch_proc_ = std::make_unique<ProcessManager>();
-    batch_proc_->Start(bcfg,
-        [hwnd = main_window_->hwnd()](std::string line) {
-            auto* s = new std::string(std::move(line));
-            PostMessageW(hwnd, WM_APP_LOG, reinterpret_cast<WPARAM>(s), 0);
-        },
-        [hwnd = main_window_->hwnd()](int code) {
-            PostMessageW(hwnd, WM_APP_EXIT, 1 /*batch*/, static_cast<LPARAM>(code));
-        });
+        batch_proc_->Start(bcfg,
+            [this](std::string line) {
+                auto* s = new std::string(std::move(line));
+                POST_MSG(WM_APP_LOG, reinterpret_cast<WPARAM>(s), 0);
+            },
+            [this](int code) {
+                POST_MSG(WM_APP_EXIT, 1 /*batch*/, static_cast<LPARAM>(code));
+            });
+    }
 }
 
 void CapsWriterApp::StopBatch() {
     if (batch_proc_ && batch_proc_->running()) {
         batch_proc_->Stop(3000);
-    }
-    if (auto* batch = main_window_->batch()) {
-        batch->start_btn.enabled = true;
-        batch->stop_btn.enabled  = false;
-        batch->progress_text = L"已停止";
-        batch->SetLamp(Lamp::Red);
-        InvalidateRect(main_window_->hwnd(), nullptr, FALSE);
     }
 }
 
@@ -349,52 +249,30 @@ bool CapsWriterApp::WaitForPort(uint16_t port, int timeout_ms) {
 }
 
 // ---------------------------------------------------------------------------
-// HandleAppMessage — worker thread → UI thread PostMessage dispatch.
+// Open helpers
 // ---------------------------------------------------------------------------
 
-void CapsWriterApp::HandleAppMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
-    if (!main_window_) return;
-    auto* batch = main_window_->batch();
+void CapsWriterApp::OpenLogDir() const {
+    std::wstring logs_path = paths_.root_dir + L"\\logs";
+    ShellExecuteW(nullptr, L"open", logs_path.c_str(), nullptr, nullptr, SW_SHOW);
+}
 
-    switch (msg) {
-    case WM_APP_LOG: {
-        auto* line = reinterpret_cast<std::string*>(wparam);
-        if (batch) batch->log_view.AppendRawLine(*line);
-        delete line;
-        InvalidateRect(main_window_->hwnd(), nullptr, FALSE);
-        break;
-    }
-    case WM_APP_EXIT: {
-        int which = static_cast<int>(wparam);  // 0 = server, 1 = batch
-        int code  = static_cast<int>(lparam);
-        if (batch) {
-            batch->start_btn.enabled = true;
-            batch->stop_btn.enabled  = false;
-            if (code == 0) {
-                batch->SetLamp(Lamp::Red);
-                batch->progress_text = (which == 0 ? L"服务端退出" : L"批量转录完成");
-            } else {
-                batch->SetLamp(Lamp::Yellow);
-                batch->progress_text = (which == 0 ? L"服务端异常退出" : L"批量转录异常退出");
-            }
-        }
-        batch_proc_.reset();
-        InvalidateRect(main_window_->hwnd(), nullptr, FALSE);
-        break;
-    }
-    case WM_APP_LAMP: {
-        int v = static_cast<int>(wparam);
-        if (!batch) break;
-        if (v == 1) batch->SetLamp(Lamp::Yellow);
-        else if (v == 2) batch->SetLamp(Lamp::Red);
-        else batch->SetLamp(Lamp::Green);
-        InvalidateRect(main_window_->hwnd(), nullptr, FALSE);
-        break;
-    }
-    case WM_APP_START_BATCH: {
-        // Deferred — server_proc_ now running, call StartBatch core.
-        // Simplest: the earlier StartBatch already set up batch_proc_.
-        break;
-    }
-    }
+void CapsWriterApp::OpenHotwordsFile() const {
+    std::wstring hot_path = paths_.root_dir + L"\\hot.txt";
+    ShellExecuteW(nullptr, L"open", hot_path.c_str(), nullptr, nullptr, SW_SHOW);
+}
+
+void CapsWriterApp::OpenLicense() const {
+    std::wstring license = paths_.root_dir + L"\\LICENSE";
+    ShellExecuteW(nullptr, L"open", license.c_str(), nullptr, nullptr, SW_SHOW);
+}
+
+// ---------------------------------------------------------------------------
+// Shutdown
+// ---------------------------------------------------------------------------
+
+void CapsWriterApp::Shutdown() {
+    if (server_proc_)   { server_proc_->Stop(2000); server_proc_.reset(); }
+    if (batch_proc_)    { batch_proc_->Stop(2000); batch_proc_.reset(); }
+    tray_.reset();
 }

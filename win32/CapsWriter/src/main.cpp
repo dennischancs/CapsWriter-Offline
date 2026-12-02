@@ -1,24 +1,61 @@
-// Entry point — no console window, DPI-aware, COM initialized inside App.
-//
-// Build:
-//   cmake -B build -G "Visual Studio 17 2022" -A x64
-//   cmake --build build --config Release
+// main.cpp — entry point for CapsWriter Win32++ GUI.
+// CRITICAL: wxx_setup.h MUST be included first — it defines macros, CObject, windows.h
+// that Win32++ classes depend on. Omitting it causes runtime crashes.
+#include "wxx_setup.h"
+#include "wxx_frame.h"
+#include <commctrl.h>
+#include <fstream>
 
+#include "window/main_frame.h"
 #include "app/capswriter_app.h"
 
-#include <windows.h>
-#include <memory>
+class CCapsWriterWinApp : public Win32xx::CWinApp {
+public:
+    CMainFrame m_frame;
 
-// Use wWinMain — Windows.h under UNICODE #define WinMain wWinMain, and MSVC
-// CRT start code looks for wWinMain in UNICODE builds.
-int WINAPI wWinMain(HINSTANCE /*hInst*/,
-                    HINSTANCE /*hPrev*/,
-                    LPWSTR    /*lpCmd*/,
-                    int       nCmdShow) {
-    // DPI awareness — call before any HWND creation. Coarse-grained here;
-    // MainWindow::Create will refine to PER_MONITOR_AWARE_V2.
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+    virtual BOOL InitInstance() override {
+        // DPI awareness — must be before any window creation.
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    auto app = std::make_unique<CapsWriterApp>();
-    return app->Run(nCmdShow);
+        // Register Common Controls (tab, progressbar, listview, comboboxex, standard).
+        INITCOMMONCONTROLSEX icc = { sizeof(icc),
+            ICC_TAB_CLASSES | ICC_PROGRESS_CLASS | ICC_LISTVIEW_CLASSES |
+            ICC_STANDARD_CLASSES | ICC_BAR_CLASSES };
+        InitCommonControlsEx(&icc);
+
+        // Resolve backend paths + refresh models.
+        app.ResolveToolPaths();
+        app.RefreshModels();
+
+        // Create frame — creates top-level window + sends WM_CREATE (OnCreate).
+        m_frame.Create();
+
+        // Make visible.
+        m_frame.ShowWindow(SW_SHOW);
+        m_frame.UpdateWindow();
+
+        return TRUE;
+    }
+
+    CapsWriterApp app;
+};
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+
+    try {
+        CCapsWriterWinApp app;
+        return app.Run();
+    }
+    catch (const Win32xx::CException& e) {
+        std::wstring msg = e.GetText();
+        MessageBoxW(nullptr, msg.c_str(), L"CapsWriter Error", MB_ICONERROR);
+    }
+    catch (const std::exception& e) {
+        MessageBoxA(nullptr, e.what(), "CapsWriter Error", MB_ICONERROR);
+    }
+    catch (...) {
+        MessageBoxW(nullptr, L"Unknown exception", L"CapsWriter Error", MB_ICONERROR);
+    }
+    return 1;
 }

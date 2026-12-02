@@ -1,9 +1,10 @@
 #pragma once
 
-// ConfigBridge launches python.exe to dump/apply config via config_form.py.
+// ConfigBridge launches python.exe (or config_form.exe) to dump/apply config.
 //
 // Command:  python -m core.tools.config_form dump   (produces JSON on stdout)
 //           python -m core.tools.config_form apply  (JSON via stdin)
+// Or:       config_form.exe dump / apply
 
 #include <string>
 #include <optional>
@@ -19,7 +20,9 @@ struct ConfigDump {
 class ConfigBridge {
 public:
     // root_dir is the project root containing config_client.py / config_server.py.
-    ConfigBridge(std::wstring root_dir, std::wstring python_exe = L"python.exe");
+    // config_exe is either a full path to config_form.exe, or "python.exe".
+    // use_python tells whether to prepend "-m core.tools.config_form" to args.
+    ConfigBridge(std::wstring root_dir, std::wstring config_exe = L"python.exe", bool use_python = true);
 
     // Synchronous — returns JSON string on success.
     std::optional<std::string> DumpConfig();
@@ -38,5 +41,6 @@ private:
     RunResult Run(std::vector<std::wstring> args, const std::string& stdin_data = "");
 
     std::wstring root_dir_;
-    std::wstring python_exe_;
+    std::wstring config_exe_;
+    bool use_python_;
 };
