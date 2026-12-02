@@ -95,6 +95,9 @@ public:
     // RefreshModels writes discovered models into this vector — MainFrame polls.
     std::vector<std::pair<std::wstring, std::wstring>> current_models;  // id, label
 
+    // 默认模型 id：config_server.py 当前选择（qwen auto 按内存解析）→ 优先级第一项。
+    std::wstring default_model_id;
+
     // Singleton accessor — CCapsWriterApp in main.cpp sets this at startup.
     static CapsWriterApp* GetInstance() { return s_instance; }
     static void SetInstance(CapsWriterApp* p) { s_instance = p; }

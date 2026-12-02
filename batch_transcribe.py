@@ -1086,10 +1086,13 @@ def save_model_type(path, model, choices=MODEL_IDS):
 
 def read_qwen_variant(text):
     """读 Qwen 规格。没有这一行时按 auto。旧的 1.7 / 0.6 仍认成 8bit。"""
-    from core.server.engines.mlx.variant import normalize_qwen_variant
-
     match = _VARIANT_RE.search(text or '')
     found = match.group('value').lower() if match else 'auto'
+    try:
+        from core.server.engines.mlx.variant import normalize_qwen_variant
+    except ImportError:
+        # Windows 没有 mlx 引擎，本地做同样的别名归一。
+        normalize_qwen_variant = lambda v: {'1.7': '1.7b', '0.6': '0.6b'}.get(str(v).lower(), str(v).lower())
     variant = normalize_qwen_variant(found)
     if variant in _QWEN_VARIANTS:
         return variant
@@ -1112,7 +1115,15 @@ def write_qwen_variant(text, variant):
 
 def effective_qwen_variant(preference='auto', memory=None, present=None):
     """auto 按统一内存和本机目录选规格，规则和加载模型时相同。"""
-    from core.server.engines.mlx.variant import MEMORY_16GB, select_qwen_variant
+    if preference in _QWEN_VARIANTS:
+        return preference
+    try:
+        from core.server.engines.mlx.variant import MEMORY_16GB, select_qwen_variant
+    except ImportError:
+        # Windows 没有 mlx 引擎：按内存阈值选规格。
+        if memory is None:
+            memory = 16 * 1024 * 1024 * 1024
+        return '1.7b' if memory >= 16 * 1024 * 1024 * 1024 else '0.6b'
 
     if memory is None:
         try:
@@ -1126,10 +1137,13 @@ def effective_qwen_variant(preference='auto', memory=None, present=None):
 
 def ready_qwen_dirs(root=None):
     """本机已经放好权重的 MLX 目录。没有 models/mlx 时返回空列表。"""
-    from core.server.engines.mlx.catalog import ready_dirs
-
     base = ROOT if root is None else Path(root)
-    return ready_dirs(base / 'models' / 'mlx')
+    try:
+        from core.server.engines.mlx.catalog import ready_dirs
+        return ready_dirs(base / 'models' / 'mlx')
+    except ImportError:
+        # Windows 没有 mlx 引擎，也没有 models/mlx 目录。
+        return []
 
 
 def split_model_choice(choice):
@@ -2220,9 +2234,12 @@ def lead_process_group(setpgrp=None) -> bool:
     """本进程当组长。停止时的信号能到 ffmpeg，到不了另开会话的服务端。
 
     测试会调用 main()，所以只有直接运行这个文件时才入组。
+    Windows 没有 setpgrp，直接跳过。
     """
     if setpgrp is None:
-        setpgrp = os.setpgrp
+        setpgrp = getattr(os, 'setpgrp', None)
+        if setpgrp is None:
+            return False
     try:
         setpgrp()
     except OSError:

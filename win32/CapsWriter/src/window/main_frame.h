@@ -18,6 +18,20 @@
 #include "resource.h"
 
 // ---------------------------------------------------------------------------
+// CPlainTab — CTab used as a bare tab strip (no AddTabPage view pages).
+//
+// CRITICAL: CTab::OnTCNSelChange does `m_allTabPageInfo[page]` — an OOB access
+// on an empty vector — because we manage page visibility ourselves instead of
+// calling AddTabPage. Win32++ reflects WM_NOTIFY to the child BEFORE the
+// parent's OnNotify, so overriding OnNotify in CMainFrame cannot prevent the
+// crash. Neutralizing reflection here is the only reliable fix.
+// ---------------------------------------------------------------------------
+class CPlainTab : public Win32xx::CTab {
+public:
+    virtual LRESULT OnNotifyReflect(WPARAM, LPARAM) override { return 0; }
+};
+
+// ---------------------------------------------------------------------------
 // CMainFrame — inherits CWnd, NOT CFrame.
 // ---------------------------------------------------------------------------
 class CMainFrame : public Win32xx::CWnd {
@@ -54,7 +68,8 @@ private:
     void HandleAppMessage(UINT msg, WPARAM wparam, LPARAM lparam);
     void AppendLogLine(const std::string& line);
     void UpdateProgressFromLog(const std::string& line);
-    void RefreshModelComboBox();
+    void SyncModelCombos();          // Rebuild model + settings combos from app state.
+    void HandleModelRefreshTimer();  // WM_TIMER: rescan models, sync UI when changed.
     void UpdateButtonStates(bool running);
 
     // Tray menu popup.
@@ -65,7 +80,7 @@ private:
     HBRUSH lamp_brush_ = nullptr;  // One brush per lamp color, reused.
 
     // ---- Native Win32++ controls (all owned by MainFrame) ----
-    Win32xx::CTab          tab_;
+    CPlainTab              tab_;
     Win32xx::CEdit         path_edit_;
     Win32xx::CButton       browse_btn_;
     Win32xx::CButton       model_refresh_btn_;
@@ -106,7 +121,12 @@ private:
     static constexpr int IDC_SETTINGS_SAVE = 1005;
 
     // Model state.
-    int current_model_index_ = 0;
+    std::vector<std::wstring> combo_ids_;   // Model ids parallel to model_cb_ items.
+    std::wstring selected_model_id_;       // Id of the combo selection (ASCII).
     int batch_total_ = 0;
     int batch_current_ = 0;
+
+    // Auto model-refresh timer (rescans models/ every few seconds).
+    static constexpr UINT_PTR kModelRefreshTimerId = 1;
+    static constexpr UINT     kModelRefreshIntervalMs = 5000;
 };

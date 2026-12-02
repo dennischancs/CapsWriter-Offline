@@ -310,14 +310,26 @@ python -m core.tools.config_form apply < JSONstdin
 | 21 | `portWait` | 内联 | ✅ |
 | 22-23 | 听写相关 | **不动** Python 端 | — |
 
-### 5.3 模型扫描（Windows 布局兼容）
+### 5.3 模型扫描（Windows 原生，无 MLX）
 
-Swift 版硬编码 `mlx/SenseVoiceSmall/model.safetensors`。C++ 版做了**模糊匹配**：
-- 扫描 `models/` + `models/mlx/` 两层
-- 子串匹配目录名 → 自动识别 SenseVoice-Small、Fun-ASR-Nano、Qwen3-ASR、Paraformer
-- 检查任意 `.onnx` / `.safetensors` / `.gguf` 文件
+Windows 不使用 macOS 的 MLX 引擎。C++ 版按 **GGUF 布局模糊匹配**：
+- 扫描 `models/`（含嵌套一层，如 `models/Qwen3-ASR/Qwen3-ASR-1.7B/`）
+- 子串匹配目录名 → 自动识别 SenseVoice-Small、Fun-ASR-Nano、Qwen3-ASR（1.7B/0.6B）、Paraformer
+- 检查任意 `.onnx` / `.safetensors` / `.gguf` 权重文件
+- **结果按优先级排序**（目录顺序）：sensevoice → fun_asr_nano → qwen_asr:1.7b → qwen_asr:0.6b → paraformer
 
-**验证结果**：打包版 `D:\tools\smalltools\CapsWriter-Offline\models/` 正确识别 3 个模型 ✅
+**默认模型解析**（`resolve_default_model`）：
+1. `config_server.py` 当前选择优先（qwen 规格无效/auto → 按 RAM ≥16GB 选 1.7b / 0.6b）
+2. 指向的模型未安装 → 回退优先级第一项
+
+**自动刷新**：CMainFrame 5s `WM_TIMER` 重扫 `models/`，列表 id/label 有变化才
+`SyncModelCombos()`（批量页 + 设置页两个下拉框同步，选择按 id 保留不跳变）。
+
+**模型加载协议**：`StartBatch` 传 `--model <id>` 给 `batch_transcribe.py`，
+由它写 `config_server.py` 并在模型不一致时自动重启服务端 —— GUI 不直接改配置。
+
+**验证结果**：打包版 `D:\tools\smalltools\CapsWriter-Offline\models/` 正确识别 3 个模型，
+默认选中 config 当前项 Qwen3-ASR 1.7B ✅
 
 ---
 
@@ -353,14 +365,17 @@ Swift 版硬编码 `mlx/SenseVoiceSmall/model.safetensors`。C++ 版做了**模�
 │  │    ├── SetClassLongPtr(GCLP_HICON=-14, GCLP_HICONSM=-34)          │ │
 │  │    ├── CreateBatchPage() → 全部原生控件 CreateEx                   │ │
 │  │    ├── pApp->AttachTray(GetHwnd())                                │ │
-│  │    ├── pApp->RefreshModels() → model_cb_.ResetContent/AddString   │ │
+│  │    ├── SyncModelCombos() → 批量页+设置页模型下拉框同步              │ │
+│  │    ├── SetTimer(模型自动刷新, 5s) → RefreshModels + 变化才同步      │ │
 │  │    └── DoLayout() → MoveWindow 绝对坐标布局                        │ │
 │  │                                                                   │ │
 │  │  OnDestroy(): PostQuitMessage(0)                                   │ │
 │  │                                                                   │ │
 │  │  WndProc():                                                       │ │
 │  │    ├── WM_TRAYICON (callback_message) → HandleTrayMessage         │ │
-│  │    ├── WM_APP_LOG / WM_APP_BATCH_* → HandleAppMessage             │ │
+│  │    ├── WM_TIMER(模型自动刷新) → HandleModelRefreshTimer            │ │
+│  │    ├── WM_APP_LOG / WM_APP_LAMP / WM_APP_START_BATCH / WM_APP_EXIT│ │
+│  │    │    → HandleAppMessage（含 tuple 指针 delete）                  │ │
 │  │    └── CWnd::WndProc 兜底                                         │ │
 │  │                                                                   │ │
 │  │  OnMessageReflect():                                              │ │
@@ -554,16 +569,28 @@ SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 | 4 | batch_transcribe import + prepare_server + port open | ✅ |
 | 5 | 模型权重识别 (Fun-ASR-Nano, SenseVoice-Small) | ✅ |
 
+### ✅ 阶段 4：三项缺陷修复（设置页闪退 / 模型自动刷新 / 默认模型优先级）
+
+| # | 测试（配套后端 `D:\tools\smalltools\CapsWriter-Offline`，UI 自动化实测） | 结果 |
+|---|---|---|
+| 1 | 点击「设置」Tab（真实鼠标点击 TCN_SELCHANGE 路径）不再闪退 | ✅ |
+| 2 | 模型列表 5s 定时自动重扫，列表变化才同步 UI，选择不跳变 | ✅ |
+| 3 | 模型按优先级排序：SenseVoice → Fun-ASR → Qwen3-ASR → Paraformer | ✅ |
+| 4 | 默认模型 = config_server.py 当前选择（qwen_asr→1.7b），否则优先级第一项 | ✅ |
+| 5 | `--model qwen_asr:1.7b` 正确传给 batch_transcribe（写入配置+自动重启服务端） | ✅ |
+| 6 | 开始转录后按钮禁用，进程退出后自动恢复（WM_APP_EXIT 处理） | ✅ |
+| 7 | 日志 UTF-8 正确解码（修复 GBK 乱码） | ✅ |
+| 8 | Windows 不依赖 macOS MLX（GUI 目录去掉量化变体；batch 脚本 mlx 导入加回退） | ✅ |
+
 ### 📋 待完善（Post-release）
 
-- [ ] ConfigBridge：完整 dump/apply 流程
-- [ ] SettingsWindow：表单实现（addr/port/threshold/...）
+- [ ] ConfigBridge：完整 dump/apply 流程（设置页「写入配置」当前是占位提示）
 - [ ] 模型切换 probePort 循环 40×0.5s (20s)
 - [ ] 关闭对话框 MessageBoxW 三按钮 + 记住选择
 - [ ] 窗口记忆大小/位置
 - [ ] 暗色主题 WM_SETTINGCHANGE 响应
 - [ ] IME 中文输入法（WM_IME_STARTCOMPOSITION / ENDCOMPOSITION）
-- [ ] 打包 zip
+- [ ] 打包 zip（batch_transcribe.py 需一并分发）
 
 ---
 
@@ -664,6 +691,32 @@ Win32xx::CFileDialog dlg(...);
 // ❌ 错误 — WIN32XX 不是正确的命名空间
 WIN32xx::CFileDialog dlg(...);
 ```
+
+### 10.9 CTab 当裸 Tab 条用会闪退（点击第二个 Tab 必崩）
+Win32++ 收到 WM_NOTIFY 时会**先把通知反射给子控件**（`OnNotifyReflect`），
+**之后才调父窗口的 OnNotify**。`CTab::OnTCNSelChange` 内部直接
+`m_allTabPageInfo[page]` —— 不用 `AddTabPage` 添加视图页时这个 vector 是空的，
+点击 Tab 产生 TCN_SELCHANGE → 越界访问 → 闪退。
+**在父窗口重写 OnNotify 拦不住**（反射先于父处理）。
+
+```cpp
+// ✅ 正确 — 派生 CPlainTab，把反射拦截掉，页面显隐由父窗口自己管理
+class CPlainTab : public Win32xx::CTab {
+public:
+    virtual LRESULT OnNotifyReflect(WPARAM, LPARAM) override { return 0; }
+};
+```
+
+### 10.10 子进程日志是 UTF-8，Win32++ AtoW 按 GBK 转码会乱码
+Python 后端（`-u`）管道输出 UTF-8，`AtoW` 走 ANSI(CP_ACP=GBK)。
+用 `MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, ...)` 严格解码，
+失败（真是 ANSI 编码）再回退 CP_ACP。
+
+### 10.11 WM_APP 消息区间必须有人处理，否则泄漏 + 状态卡死
+`StartBatch` 的延迟启动线程会 `new std::tuple<...>` 后 PostMessage
+`WM_APP_START_BATCH`；`HandleAppMessage` 若不处理该消息，tuple 泄漏、
+转录永远不开始。同理 `WM_APP_EXIT` 不处理则「开始转录」按钮永远禁用。
+**新增 POST_MSG 的同时必须在 HandleAppMessage 增加对应 case 并 delete 指针载荷。**
 
 ---
 

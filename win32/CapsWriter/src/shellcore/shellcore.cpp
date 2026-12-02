@@ -238,19 +238,16 @@ std::string iso8601_now() {
 // ---------------------------------------------------------------------------
 
 namespace {
-const wchar_t* kModelCatalog[11][2] = {
-    { L"sensevoice",       L"SenseVoice Small" },
-    { L"fun_asr_nano",     L"Fun-ASR Nano" },
-    { L"qwen_asr:1.7b",    L"Qwen3-ASR 1.7B 8bit" },
-    { L"qwen_asr:1.7b-6bit",  L"Qwen3-ASR 1.7B 6bit" },
-    { L"qwen_asr:1.7b-4bit",  L"Qwen3-ASR 1.7B 4bit" },
-    { L"qwen_asr:1.7b-mxfp4", L"Qwen3-ASR 1.7B mxfp4" },
-    { L"qwen_asr:0.6b",    L"Qwen3-ASR 0.6B 8bit" },
-    { L"qwen_asr:0.6b-6bit",  L"Qwen3-ASR 0.6B 6bit" },
-    { L"qwen_asr:0.6b-4bit",  L"Qwen3-ASR 0.6B 4bit" },
-    { L"qwen_asr:0.6b-mxfp4", L"Qwen3-ASR 0.6B mxfp4" },
-    { L"paraformer",       L"Paraformer" },
+// Windows 原生目录 — 没有 macOS MLX 量化变体（6bit/4bit/mxfp4），
+// Qwen3-ASR 在 Windows 下按 GGUF 布局只有一个规格目录。
+const wchar_t* kModelCatalog[][2] = {
+    { L"sensevoice",     L"SenseVoice Small" },
+    { L"fun_asr_nano",   L"Fun-ASR Nano" },
+    { L"qwen_asr:1.7b",  L"Qwen3-ASR 1.7B" },
+    { L"qwen_asr:0.6b",  L"Qwen3-ASR 0.6B" },
+    { L"paraformer",     L"Paraformer" },
 };
+constexpr int kModelCatalogSize = static_cast<int>(std::size(kModelCatalog));
 
 bool has_weights_in(const fs::path& dir) {
     if (!fs::is_directory(dir)) return false;
@@ -277,28 +274,13 @@ bool directory_has_weights(const fs::path& base, const wchar_t* subfolder) {
     return has_weights_in(base / subfolder);
 }
 
-// qwen model folders → id mapping (subfolder names under models/mlx).
-const wchar_t* qwen_folder_for_id(const wchar_t* id) {
-    // Strip "qwen_asr:" prefix.
-    if (wcsncmp(id, L"qwen_asr:", 9) != 0) return nullptr;
-    const wchar_t* variant = id + 9;
-    // Map "1.7b" → "Qwen3-ASR-1.7B-8bit", "1.7b-6bit" → "Qwen3-ASR-1.7B-6bit" etc.
-    // First exact matches.
-    static const wchar_t* kFolderMap[9][2] = {
-        { L"1.7b",         L"Qwen3-ASR-1.7B-8bit" },
-        { L"1.7b-6bit",    L"Qwen3-ASR-1.7B-6bit" },
-        { L"1.7b-4bit",    L"Qwen3-ASR-1.7B-4bit" },
-        { L"1.7b-mxfp4",   L"Qwen3-ASR-1.7B-mxfp4" },
-        { L"0.6b",         L"Qwen3-ASR-0.6B-8bit" },
-        { L"0.6b-6bit",    L"Qwen3-ASR-0.6B-6bit" },
-        { L"0.6b-4bit",    L"Qwen3-ASR-0.6B-4bit" },
-        { L"0.6b-mxfp4",   L"Qwen3-ASR-0.6B-mxfp4" },
-        { L"1.7b-8bit",    L"Qwen3-ASR-1.7B-8bit" },
-    };
-    for (auto& pair : kFolderMap) {
-        if (_wcsicmp(variant, pair[0]) == 0) return pair[1];
+// 模型优先级 = 目录顺序（sensevoice → fun_asr_nano → qwen 各规格 → paraformer）。
+// 未知 id 排最后。
+int model_rank(const std::wstring& id) {
+    for (int i = 0; i < kModelCatalogSize; ++i) {
+        if (_wcsicmp(id.c_str(), kModelCatalog[i][0]) == 0) return i;
     }
-    return nullptr;
+    return 100;
 }
 } // namespace
 
@@ -360,19 +342,15 @@ std::vector<ModelEntry> installed_model_choices(std::wstring_view root) {
             result.push_back({ L"paraformer", L"Paraformer" });
             continue;
         }
-        // Qwen3-ASR variants — matches dir containing "qwen3-asr" or "qwen_asr".
+        // Qwen3-ASR — Windows GGUF 布局（models/Qwen3-ASR/Qwen3-ASR-1.7B），
+        // 按目录名判断规格：含 "0.6" 为 0.6B，否则 1.7B。无 MLX 量化变体。
         if (name.find(L"qwen3-asr") != std::wstring::npos || name.find(L"qwen_asr") != std::wstring::npos) {
-            // Try to determine variant from folder name.
-            std::wstring variant = L"1.7b";  // default
-            if (name.find(L"0.6") != std::wstring::npos) variant = L"0.6b";
-            if (name.find(L"4bit") != std::wstring::npos) variant += L"-4bit";
-            else if (name.find(L"6bit") != std::wstring::npos) variant += L"-6bit";
-            else if (name.find(L"mxfp4") != std::wstring::npos) variant += L"-mxfp4";
+            std::wstring variant = (name.find(L"0.6") != std::wstring::npos) ? L"0.6b" : L"1.7b";
 
             std::wstring id = L"qwen_asr:" + variant;
             // Find display label.
             std::wstring label = L"Qwen3-ASR";
-            for (int i = 0; i < 11; ++i) {
+            for (int i = 0; i < kModelCatalogSize; ++i) {
                 if (_wcsicmp(id.c_str(), kModelCatalog[i][0]) == 0) {
                     label = kModelCatalog[i][1];
                     break;
@@ -389,7 +367,46 @@ std::vector<ModelEntry> installed_model_choices(std::wstring_view root) {
     for (auto& e : result) {
         if (seen.insert(e.id).second) deduped.push_back(std::move(e));
     }
+
+    // 按目录顺序（优先级）排序，保证默认模型可预期。
+    std::stable_sort(deduped.begin(), deduped.end(),
+        [](const ModelEntry& a, const ModelEntry& b) {
+            return model_rank(a.id) < model_rank(b.id);
+        });
     return deduped;
+}
+
+// ---------------------------------------------------------------------------
+// Default model resolution — mirrors macOS readModelChoice + resolvedAutoVariant:
+// config_server.py 当前选择优先；qwen_asr / qwen_asr:auto 按内存 + 已装目录解析
+// 变体；config 指向的模型不存在时回退到优先级第一项。
+// ---------------------------------------------------------------------------
+
+std::wstring resolve_default_model(std::wstring_view root,
+                                   const std::vector<ModelEntry>& installed,
+                                   uint64_t memory_bytes) {
+    if (installed.empty()) return L"";
+    const std::wstring fallback = installed.front().id;  // 优先级最高项
+
+    auto config = read_file_text(std::wstring(root) + L"/config_server.py");
+    if (!config) return fallback;
+    auto choice = read_model_choice(*config);
+    if (!choice) return fallback;
+
+    std::string id = *choice;
+    // Windows 无 MLX 规格：config 写 auto/缺规格时按内存规则选 1.7b / 0.6b。
+    if (id == "qwen_asr" || id == "qwen_asr:auto" ||
+        id == "qwen_asr:1.7" || id == "qwen_asr:0.6") {
+        const char* variant = memory_bytes >= (uint64_t)16 * 1024 * 1024 * 1024
+                              ? "1.7b" : "0.6b";
+        id = std::string("qwen_asr:") + variant;
+    }
+
+    std::wstring wid(id.begin(), id.end());  // 模型 ID 均为 ASCII
+    for (auto& m : installed) {
+        if (_wcsicmp(m.id.c_str(), wid.c_str()) == 0) return m.id;
+    }
+    return fallback;
 }
 
 // ---------------------------------------------------------------------------
@@ -415,18 +432,13 @@ std::optional<std::string> read_model_choice(std::string_view config_text) {
         if (std::regex_search(line, vm, kVariant)) { variant = vm[1].str(); break; }
     }
 
-    // Only qwen_asr carries a variant.
-    static const std::set<std::string> kQwenVariants = {
-        "1.7b", "1.7b-8bit", "1.7b-6bit", "1.7b-4bit", "1.7b-mxfp4",
-        "0.6b", "0.6b-8bit", "0.6b-6bit", "0.6b-4bit", "0.6b-mxfp4",
-    };
-
+    // Only qwen_asr carries a variant. Windows 只有 1.7b / 0.6b 两种规格，
+    // 其余（含 MLX 量化名）视为 auto，由 resolve_default_model 按内存解析。
     if (engine == "qwen_asr") {
+        if (variant == "1.7" || variant == "1.7b" || variant == "1.7b-8bit") return "qwen_asr:1.7b";
+        if (variant == "0.6" || variant == "0.6b" || variant == "0.6b-8bit") return "qwen_asr:0.6b";
         if (variant.empty()) return "qwen_asr";
-        // Normalize aliases.
-        if (variant == "1.7" || variant == "1.7b") variant = "1.7b";
-        if (variant == "0.6" || variant == "0.6b") variant = "0.6b";
-        return "qwen_asr:" + (kQwenVariants.count(variant) ? variant : variant);
+        return "qwen_asr:auto";
     }
     return engine;
 }
@@ -451,39 +463,6 @@ bool write_model_choice(std::string& config_text, std::string_view choice) {
     config_text.replace(vm[0].first, vm[0].second,
         "  qwen_mlx_variant = '" + variant + "'");
     return true;
-}
-
-// ---------------------------------------------------------------------------
-// Qwen auto variant resolution.
-// ---------------------------------------------------------------------------
-
-std::string resolve_auto_variant(uint64_t memory_bytes, const std::vector<std::wstring>& installed_qwen_folders) {
-    // Match folder names to qwen catalog.
-    static const wchar_t* kLargeOrder[4] = {
-        L"1.7b", L"1.7b-6bit", L"1.7b-4bit", L"1.7b-mxfp4",
-    };
-    static const wchar_t* kSmallOrder[4] = {
-        L"0.6b", L"0.6b-6bit", L"0.6b-4bit", L"0.6b-mxfp4",
-    };
-    const wchar_t** order = memory_bytes >= (uint64_t)16 * 1024 * 1024 * 1024
-                            ? kLargeOrder : kSmallOrder;
-    const int kOrderSize = 4;
-
-    for (int i = 0; i < kOrderSize; ++i) {
-        const wchar_t* variant = order[i];
-        auto* folder = qwen_folder_for_id((std::wstring(L"qwen_asr:") + variant).c_str());
-        if (!folder) continue;
-        auto it = std::find_if(installed_qwen_folders.begin(), installed_qwen_folders.end(),
-            [folder](const std::wstring& f) { return _wcsicmp(f.c_str(), folder) == 0; });
-        if (it != installed_qwen_folders.end()) {
-            // Convert wchar variant → std::string variant.
-            size_t len = wcslen(variant);
-            std::string v(len, '\0');
-            for (size_t j = 0; j < len; ++j) v[j] = static_cast<char>(variant[j]);
-            return v;
-        }
-    }
-    return memory_bytes >= (uint64_t)16 * 1024 * 1024 * 1024 ? "1.7b" : "0.6b";
 }
 
 // ---------------------------------------------------------------------------
@@ -559,7 +538,7 @@ bool accepts_model(const std::string& model) {
     };
     if (kIds.count(model)) return true;
     // Also accept catalog entries with colons (convert wchar_t* to std::string).
-    for (int i = 0; i < 11; ++i) {
+    for (int i = 0; i < kModelCatalogSize; ++i) {
         const wchar_t* cid_w = kModelCatalog[i][0];
         // Convert wchar → narrow (ASCII only for model IDs).
         std::string cid;

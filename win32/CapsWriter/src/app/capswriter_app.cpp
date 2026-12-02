@@ -126,6 +126,12 @@ void CapsWriterApp::RefreshModels() {
     for (auto& m : models) {
         current_models.push_back({m.id, m.label});
     }
+
+    // 解析默认模型：config 当前选择 → qwen auto 按内存/已装目录解析 → 优先级第一项。
+    MEMORYSTATUSEX ms = {};
+    ms.dwLength = sizeof(ms);
+    GlobalMemoryStatusEx(&ms);
+    default_model_id = resolve_default_model(paths_.root_dir, models, ms.ullTotalPhys);
 }
 
 // ---------------------------------------------------------------------------
@@ -213,6 +219,13 @@ void CapsWriterApp::StartBatch(const std::wstring& target,
             bcfg.args = {};
         }
         bcfg.args.push_back(target);
+
+        // 传入所选模型 — batch_transcribe 负责：写入 config_server.py，
+        // 配置或正在运行的模型不一致时先重启服务端（即"默认加载模型"）。
+        if (!model_id.empty()) {
+            bcfg.args.push_back(L"--model");
+            bcfg.args.push_back(std::wstring(model_id.begin(), model_id.end()));  // ID 为 ASCII
+        }
 
         if (!recursive) bcfg.args.push_back(L"--no-recursive");
         if (!split_long) bcfg.args.push_back(L"--no-long-fallback");

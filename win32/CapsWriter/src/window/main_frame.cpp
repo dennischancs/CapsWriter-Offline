@@ -10,6 +10,7 @@
 #include <regex>
 #include <fstream>
 #include <string>
+#include <tuple>
 
 // Tray menu command IDs — no conflict with resource.h (120-122).
 static constexpr int TRY_OPEN_LOG     = 2000;
@@ -87,9 +88,12 @@ int CMainFrame::OnCreate(CREATESTRUCT& cs) {
         pApp->AttachTray(GetHwnd());
     }
 
-    RefreshModelComboBox();
+    SyncModelCombos();
     header_text_.SetWindowText(L"待转录 0 个");
     SetLamp(Lamp::Yellow);
+
+    // 模型自动刷新 — 周期性重扫 models/ 目录，列表变化时同步下拉框。
+    SetTimer(kModelRefreshTimerId, kModelRefreshIntervalMs, nullptr);
 
     DoLayout();
     return rc;
@@ -289,13 +293,8 @@ void CMainFrame::DoLayout() {
     sy += gap_y + 4;
     settings_save_btn_.MoveWindow(settings_x + settings_label_w + 8, sy, 120, 32);
 
-    // Make settings form model_cb contain the same items as batch model_cb.
-    settings_cb_model_.ResetContent();
-    auto* pApp = CapsWriterApp::GetInstance();
-    if (pApp) {
-        for (auto& m : pApp->current_models) settings_cb_model_.AddString(m.second.c_str());
-        if (!pApp->current_models.empty()) settings_cb_model_.SetCurSel(0);
-    }
+    // NOTE: combo contents are managed by SyncModelCombos(), not layout —
+    // repopulating here used to reset the selection on every resize.
 
     // ---- Apply tab visibility ----
     ApplyTabVisibility();
@@ -373,6 +372,7 @@ void CMainFrame::OnClose() {
 }
 
 void CMainFrame::OnDestroy() {
+    KillTimer(kModelRefreshTimerId);
     if (lamp_brush_) { DeleteObject(lamp_brush_); lamp_brush_ = nullptr; }
     CWnd::OnDestroy();
     PostQuitMessage(0);
@@ -392,11 +392,7 @@ BOOL CMainFrame::OnCommand(WPARAM wparam, LPARAM lparam) {
     }
     case IDC_REFRESH_MODEL:
         if (auto* pApp = CapsWriterApp::GetInstance()) pApp->RefreshModels();
-        RefreshModelComboBox();
-        // Also refresh settings model combo.
-        settings_cb_model_.ResetContent();
-        if (auto* pApp2 = CapsWriterApp::GetInstance())
-            for (auto& m : pApp2->current_models) settings_cb_model_.AddString(m.second.c_str());
+        SyncModelCombos();
         return TRUE;
 
     case IDC_START: {
@@ -404,10 +400,14 @@ BOOL CMainFrame::OnCommand(WPARAM wparam, LPARAM lparam) {
         if (!pApp) return TRUE;
         CStringW target_str = path_edit_.GetWindowText();
         std::wstring target = target_str.GetString();
+
+        // 以当前下拉框选中项为准（combo_ids_ 与下拉框内容一一对应）。
         int sel = model_cb_.GetCurSel();
-        std::string model_id;
-        if (sel >= 0 && static_cast<size_t>(sel) < pApp->current_models.size())
-            model_id = WtoA(pApp->current_models[sel].first.c_str()).c_str();
+        std::wstring model_w;
+        if (sel >= 0 && static_cast<size_t>(sel) < combo_ids_.size())
+            model_w = combo_ids_[sel];
+        selected_model_id_ = model_w;
+        std::string model_id(model_w.begin(), model_w.end());  // 模型 ID 均为 ASCII
 
         bool recursive    = (recursive_cb_.GetCheck() == BST_CHECKED);
         bool split_long   = (split_cb_.GetCheck() == BST_CHECKED);
@@ -481,6 +481,10 @@ LRESULT CMainFrame::OnMessageReflect(UINT msg, WPARAM wparam, LPARAM lparam) {
 
 LRESULT CMainFrame::WndProc(UINT msg, WPARAM wparam, LPARAM lparam) {
     try {
+        if (msg == WM_TIMER && wparam == kModelRefreshTimerId) {
+            HandleModelRefreshTimer();
+            return 0;
+        }
         if (auto* pApp = CapsWriterApp::GetInstance()) {
             if (auto* tray = pApp->tray(); tray && msg == tray->callback_message()) {
                 return HandleTrayMessage(wparam, lparam);
@@ -531,7 +535,7 @@ void CMainFrame::ShowTrayMenu() {
 // App messages.
 // ---------------------------------------------------------------------------
 
-void CMainFrame::HandleAppMessage(UINT msg, WPARAM wparam, LPARAM) {
+void CMainFrame::HandleAppMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
     switch (msg) {
     case CapsWriterApp::WM_APP_LOG: {
         auto* line = reinterpret_cast<std::string*>(wparam);
@@ -541,6 +545,34 @@ void CMainFrame::HandleAppMessage(UINT msg, WPARAM wparam, LPARAM) {
         delete line;
         break;
     }
+    case CapsWriterApp::WM_APP_LAMP: {
+        // CapsWriterApp 的约定：1=红, 2=黄, 3=绿（见 StartBatch 内 POST_MSG）。
+        int v = static_cast<int>(wparam);
+        if (v == 1)      SetLamp(Lamp::Red);
+        else if (v == 2) SetLamp(Lamp::Yellow);
+        else             SetLamp(Lamp::Green);
+        break;
+    }
+    case CapsWriterApp::WM_APP_START_BATCH: {
+        // 服务端端口就绪后，从等待线程转回 UI 线程启动批量转录。
+        using BatchParams = std::tuple<std::wstring, std::string, bool, bool, bool, bool, bool, bool>;
+        auto* t = reinterpret_cast<BatchParams*>(lparam);
+        if (t) {
+            auto* pApp = CapsWriterApp::GetInstance();
+            if (pApp) pApp->StartBatch(std::get<0>(*t), std::get<1>(*t),
+                                       std::get<2>(*t), std::get<3>(*t),
+                                       std::get<4>(*t), std::get<5>(*t),
+                                       std::get<6>(*t), std::get<7>(*t));
+            delete t;
+        }
+        break;
+    }
+    case CapsWriterApp::WM_APP_EXIT: {
+        // wparam: 0 = 服务端进程退出, 1 = 批量转录进程退出。
+        if (wparam == 1) { UpdateButtonStates(false); SetLamp(Lamp::Green); }
+        else             { SetLamp(Lamp::Yellow); }
+        break;
+    }
     case CapsWriterApp::WM_APP_BATCH_STARTED: UpdateButtonStates(true); SetLamp(Lamp::Green); break;
     case CapsWriterApp::WM_APP_BATCH_DONE:   UpdateButtonStates(false); break;
     case CapsWriterApp::WM_APP_BATCH_FAILED: UpdateButtonStates(false); SetLamp(Lamp::Red); break;
@@ -548,8 +580,22 @@ void CMainFrame::HandleAppMessage(UINT msg, WPARAM wparam, LPARAM) {
 }
 
 void CMainFrame::AppendLogLine(const std::string& line) {
-    Win32xx::AtoW wconv(line.c_str());
-    std::wstring w = wconv.c_str();
+    // 后端（Python）输出为 UTF-8；Win32++ AtoW 按 ANSI(GBK) 转码会产生乱码。
+    // 先按 UTF-8 严格解码，失败再回退 ANSI。
+    std::wstring w;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                line.data(), static_cast<int>(line.size()), nullptr, 0);
+    if (n > 0) {
+        w.resize(n);
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                            line.data(), static_cast<int>(line.size()), w.data(), n);
+    } else {
+        n = MultiByteToWideChar(CP_ACP, 0, line.data(), static_cast<int>(line.size()), nullptr, 0);
+        if (n > 0) {
+            w.resize(n);
+            MultiByteToWideChar(CP_ACP, 0, line.data(), static_cast<int>(line.size()), w.data(), n);
+        }
+    }
     int idx = log_view_.GetItemCount();
     log_view_.InsertItem(idx, w.c_str());
     log_view_.EnsureVisible(idx, FALSE);
@@ -587,16 +633,70 @@ void CMainFrame::UpdateProgressFromLog(const std::string& line) {
 }
 
 // ---------------------------------------------------------------------------
-// RefreshModelComboBox.
+// Model combos sync.
 // ---------------------------------------------------------------------------
 
-void CMainFrame::RefreshModelComboBox() {
-    model_cb_.ResetContent();
-    current_model_index_ = 0;
+void CMainFrame::SyncModelCombos() {
     auto* pApp = CapsWriterApp::GetInstance();
     if (!pApp) return;
-    for (auto& m : pApp->current_models) model_cb_.AddString(m.second.c_str());
-    if (!pApp->current_models.empty()) model_cb_.SetCurSel(0);
+
+    // 保留用户当前选择（按 id 匹配），刷新后尽量不跳变。
+    int sel = model_cb_.GetCurSel();
+    std::wstring keep = selected_model_id_;
+    if (sel >= 0 && static_cast<size_t>(sel) < combo_ids_.size())
+        keep = combo_ids_[sel];
+
+    combo_ids_.clear();
+    model_cb_.ResetContent();
+    settings_cb_model_.ResetContent();
+    for (auto& m : pApp->current_models) {
+        combo_ids_.push_back(m.first);
+        model_cb_.AddString(m.second.c_str());
+        settings_cb_model_.AddString(m.second.c_str());
+    }
+    if (combo_ids_.empty()) {
+        selected_model_id_.clear();
+        return;
+    }
+
+    // 期望选择：用户原选择 → 应用默认模型（config 当前项，qwen auto 按内存解析，
+    // 否则取优先级排序后的第一项）→ 优先级第一项。
+    std::wstring want = keep;
+    if (want.empty()) want = pApp->default_model_id;
+    if (want.empty()) want = combo_ids_.front();
+
+    int idx = -1;
+    for (size_t i = 0; i < combo_ids_.size(); ++i) {
+        if (_wcsicmp(combo_ids_[i].c_str(), want.c_str()) == 0) { idx = static_cast<int>(i); break; }
+    }
+    if (idx < 0) idx = 0;  // 原选择已不存在 → 默认/优先级第一项
+
+    model_cb_.SetCurSel(idx);
+    settings_cb_model_.SetCurSel(idx);
+    selected_model_id_ = combo_ids_[idx];
+
+    // ComboBox 状态变化后需主动重绘，否则可能没有视觉反馈。
+    ::InvalidateRect(model_cb_.GetHwnd(), nullptr, TRUE);
+    ::InvalidateRect(settings_cb_model_.GetHwnd(), nullptr, TRUE);
+}
+
+void CMainFrame::HandleModelRefreshTimer() {
+    auto* pApp = CapsWriterApp::GetInstance();
+    if (!pApp) return;
+
+    auto before = pApp->current_models;  // (id, label) 快照
+    pApp->RefreshModels();
+    const auto& after = pApp->current_models;
+
+    bool changed = (before.size() != after.size());
+    if (!changed) {
+        for (size_t i = 0; i < before.size(); ++i) {
+            if (before[i].first != after[i].first || before[i].second != after[i].second) {
+                changed = true; break;
+            }
+        }
+    }
+    if (changed) SyncModelCombos();
 }
 
 // ---------------------------------------------------------------------------
