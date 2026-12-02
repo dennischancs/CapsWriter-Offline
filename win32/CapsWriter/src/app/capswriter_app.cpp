@@ -1,4 +1,5 @@
 #include "app/capswriter_app.h"
+#include "app/bundled_runtime.h"
 #include "shellcore/shellcore.h"
 #include "process/process_manager.h"
 #include "tray/tray_controller.h"
@@ -68,16 +69,6 @@ fs::path ExeDirectory() {
     return fs::path(path).parent_path();
 }
 
-fs::path FindPython() {
-    const DWORD size = GetEnvironmentVariableW(L"PATH", nullptr, 0);
-    if (!size) return {};
-    std::wstring path(size, L'\0');
-    const DWORD length = GetEnvironmentVariableW(L"PATH", path.data(), size);
-    if (!length || length >= size) return {};
-    path.resize(length);
-    return FindPathPython(path);
-}
-
 fs::path ReadInstallDirectory() {
     DWORD bytes = 0;
     if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, kInstallDirValue,
@@ -97,14 +88,8 @@ bool SaveInstallDirectory(const std::wstring& path) {
 }
 
 bool OfferChooseFolder(const fs::path& path, const InstallCheck& check) {
-    const auto* title = check.backend_ready ? L"图形界面所需组件缺失" : L"未找到完整的 CapsWriter 安装";
-    std::wstring description = check.backend_ready
-        ? L"已找到 CapsWriter 服务端。若缺少脚本，请将图形界面更新 ZIP 完整解压到服务端所在目录。"
-        : L"请选择包含服务端和配置文件的 CapsWriter 安装目录。有效的目录会在下次启动时自动使用。";
-    if (check.backend_ready && check.tools.python_exe.empty()) {
-        description += L"\n请安装 Python 并将其添加到 PATH，然后在安装目录运行 "
-                       L"python -m pip install -r requirements-win-gui.txt。";
-    }
+    std::wstring description = L"请选择包含 start_server.exe 和配置文件的 CapsWriter 安装目录。"
+                               L"有效的目录会在下次启动时自动使用。";
     if (!path.empty()) description += L"\n\n当前检查：" + path.native();
     if (!check.missing.empty()) {
         description += L"\n缺少以下组件：";
@@ -115,7 +100,7 @@ bool OfferChooseFolder(const fs::path& path, const InstallCheck& check) {
     TASKDIALOGCONFIG dialog{};
     dialog.cbSize = sizeof(dialog);
     dialog.pszWindowTitle = L"CapsWriter";
-    dialog.pszMainInstruction = title;
+    dialog.pszMainInstruction = L"未找到完整的 CapsWriter 安装";
     dialog.pszContent = description.c_str();
     dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
     dialog.dwCommonButtons = TDCBF_CANCEL_BUTTON;
@@ -153,24 +138,28 @@ fs::path ChooseInstallDirectory(const fs::path& start) {
 } // namespace
 
 bool CapsWriterApp::ResolveToolPaths() {
+    const auto accept = [this](InstallCheck& check) {
+        std::wstring error;
+        const auto runtime = EnsureBundledRuntime(error);
+        if (runtime.empty()) {
+            MessageBoxW(nullptr, error.c_str(), L"CapsWriter", MB_OK | MB_ICONERROR);
+            return false;
+        }
+        paths_ = std::move(check.tools);
+        paths_.runtime_exe = runtime.native();
+        return true;
+    };
     const auto gui_dir = ExeDirectory();
-    const auto python = FindPython();
     const fs::path explicit_root = ParseCommandLineRoot();
     auto root = explicit_root.empty() ? gui_dir : explicit_root;
-    auto check = CheckInstallation(root, python);
-    if (check.ready()) {
-        paths_ = std::move(check.tools);
-        return true;
-    }
+    auto check = CheckInstallation(root);
+    if (check.ready()) return accept(check);
 
     if (explicit_root.empty()) {
         const auto saved = ReadInstallDirectory();
         if (!saved.empty()) {
-            auto remembered = CheckInstallation(saved, python);
-            if (remembered.ready()) {
-                paths_ = std::move(remembered.tools);
-                return true;
-            }
+            auto remembered = CheckInstallation(saved);
+            if (remembered.ready()) return accept(remembered);
             root = saved;
             check = std::move(remembered);
         }
@@ -179,9 +168,9 @@ bool CapsWriterApp::ResolveToolPaths() {
     while (OfferChooseFolder(root, check)) {
         root = ChooseInstallDirectory(root);
         if (root.empty()) return false;
-        check = CheckInstallation(root, python);
+        check = CheckInstallation(root);
         if (check.ready()) {
-            paths_ = std::move(check.tools);
+            if (!accept(check)) return false;
             if (!SaveInstallDirectory(paths_.root_dir)) {
                 MessageBoxW(nullptr, L"安装目录已找到，但未能保存。下次启动时可能需要重新选择。",
                             L"CapsWriter", MB_OK | MB_ICONWARNING);
@@ -208,9 +197,9 @@ void CapsWriterApp::RefreshModels() {
 
 ProcessConfig CapsWriterApp::BatchHelperCommand() const {
     ProcessConfig cfg;
-    cfg.exe = paths_.python_exe;
+    cfg.exe = paths_.runtime_exe;
     cfg.working_dir = paths_.root_dir;
-    cfg.args = {L"-X", L"utf8", L"-u", L"batch_transcribe.py"};
+    cfg.args = {L"batch", L"--install-root", paths_.root_dir};
     return cfg;
 }
 
@@ -220,10 +209,7 @@ void CapsWriterApp::ForwardHelperLog(HWND window, std::string line) {
         owned_server_ = line.substr(owner_prefix.size());
         return;
     }
-    const bool missing_dependency = line.find("ModuleNotFoundError:") != std::string::npos;
     PostLog(window, std::move(line));
-    if (missing_dependency)
-        PostLog(window, "ERROR 请在安装目录运行 python -m pip install -r requirements-win-gui.txt 安装转录依赖。");
 }
 
 void CapsWriterApp::WarmUpDefaultModel() {

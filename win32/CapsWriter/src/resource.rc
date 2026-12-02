@@ -4,9 +4,14 @@
 #include <commctrl.h>
 #include "resource.h"
 #include "capswriter_version.h"
+#include "capswriter_runtime.h"
 
 IDI_CAPSWRITER_ICON ICON "..\\assets\\icon.ico"
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
+
+#ifdef CAPSWRITER_RUNTIME_SHA256
+IDR_CAPSWRITER_RUNTIME RCDATA "capswriter_runtime.pak"
+#endif
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION CAPSWRITER_VERSION_TUPLE

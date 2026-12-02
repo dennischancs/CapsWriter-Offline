@@ -1,28 +1,11 @@
 #include "process/process_manager.h"
+#include "process/windows_arguments.h"
 #include <string>
 #include <string_view>
 #include <algorithm>
 #include <chrono>
 
 namespace {
-
-// Windows treats backslashes immediately before a quote as escape characters.
-// Double trailing backslashes so a path such as D:\ keeps its closing quote.
-void append_quoted_arg(std::wstring& command, std::wstring_view argument) {
-    command.push_back(L'"');
-    size_t backslashes = 0;
-    for (const wchar_t ch : argument) {
-        if (ch == L'\\') {
-            ++backslashes;
-            continue;
-        }
-        command.append(ch == L'"' ? 2 * backslashes + 1 : backslashes, L'\\');
-        command.push_back(ch);
-        backslashes = 0;
-    }
-    command.append(2 * backslashes, L'\\');
-    command.push_back(L'"');
-}
 
 std::wstring helper_environment() {
     constexpr std::wstring_view marker = L"CAPSWRITER_GUI_TASK_JOB=";
@@ -108,10 +91,10 @@ bool ProcessManager::Start(const ProcessConfig& cfg, OutputCb on_line, ExitCb on
 
     // ---- Build command line: "<exe> arg1 arg2 ..."
     std::wstring cmd;
-    append_quoted_arg(cmd, cfg.exe);
+    AppendQuotedArgument(cmd, cfg.exe);
     for (const auto& arg : cfg.args) {
         cmd.push_back(L' ');
-        append_quoted_arg(cmd, arg);
+        AppendQuotedArgument(cmd, arg);
     }
 
     SIZE_T attribute_size = 0;

@@ -1,12 +1,14 @@
 #include "config/config_bridge.h"
 
 #include <windows.h>
+#include <filesystem>
 #include <iostream>
 #include <iterator>
 #include <string>
 #include <string_view>
 
 namespace {
+namespace fs = std::filesystem;
 constexpr std::string_view kDump = R"({
     "client":{"sections":[{"fields":[
         {"id":"ClientConfig.addr","text":"测试.example"},
@@ -44,20 +46,30 @@ int ApplyFixture() {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc > 1) {
-        if (argc != 6 || std::wstring_view(argv[1]) != L"-X" || std::wstring_view(argv[2]) != L"utf8" ||
-            std::wstring_view(argv[3]) != L"-m" || std::wstring_view(argv[4]) != L"core.tools.config_form") return 1;
-        if (std::wstring_view(argv[5]) == L"dump") {
+        if (argc != 5 || std::wstring_view(argv[1]) != L"config" || std::wstring_view(argv[3]) != L"--root")
+            return 1;
+        const auto root = std::wstring_view(argv[4]);
+        if (!root.ends_with(L"\\") || root.find(L"CapsWriter 配置 ") == root.npos ||
+            fs::path(root).parent_path() != fs::current_path()) return 1;
+        if (std::wstring_view(argv[2]) == L"dump") {
             std::cout << kDump << std::string(65536, ' ');
             return 0;
         }
-        if (std::wstring_view(argv[5]) == L"apply") return ApplyFixture();
+        if (std::wstring_view(argv[2]) == L"apply") return ApplyFixture();
         return 1;
     }
 
     wchar_t executable[32768]{};
     const DWORD length = GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
     if (!length || length == std::size(executable)) return 1;
-    ConfigBridge bridge(L"", executable);
+    const auto directory = fs::temp_directory_path() /
+        (L"CapsWriter 配置 " + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    fs::create_directory(directory);
+    struct Scratch {
+        const fs::path& path;
+        ~Scratch() { std::error_code error; fs::remove(path, error); }
+    } scratch{directory};
+    ConfigBridge bridge(directory.native() + L"\\", executable);
     const auto initial = bridge.DumpConfig();
     if (!initial.fields || initial.fields->address != L"测试.example" || initial.fields->port != L"6016"
         || initial.fields->threshold != L"0.3" || initial.fields->model != L"qwen_asr"

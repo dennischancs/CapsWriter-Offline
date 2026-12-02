@@ -416,16 +416,16 @@ bool model_files_ready(const fs::path& root, const std::vector<fs::path>& files,
 }
 
 bool model_files_ready(const WindowsModel& model, const fs::path& root, const std::optional<fs::path>& base,
-                       const ModelPathSettings& settings, bool updated_runtime) {
+                       const ModelPathSettings& settings) {
     const auto standard = base ? std::optional{*base / model.directory} : std::nullopt;
     if (!model.path_setting) {
-        return updated_runtime && standard && std::all_of(model.files.begin(), model.files.end(), [&](const auto& file) {
+        return standard && std::all_of(model.files.begin(), model.files.end(), [&](const auto& file) {
             return ready_model_file(root / *standard / file.name);
         });
     }
     const auto dir = configured_path(settings, std::string("ModelPaths.") + model.path_setting, standard);
     const bool legacy_qwen = std::wstring_view(model.id) == L"qwen_asr:legacy";
-    const auto flat_from = updated_runtime && model.extracted_flat && dir == standard ? dir : std::nullopt;
+    const auto flat_from = model.extracted_flat && dir == standard ? dir : std::nullopt;
     const std::string argument_class = model.argument_class;
     const auto argument_dir = legacy_qwen ? configured_path(settings, argument_class + ".model_dir", dir)
                                           : std::nullopt;
@@ -434,7 +434,7 @@ bool model_files_ready(const WindowsModel& model, const fs::path& root, const st
     for (const auto& file : model.files) {
         const auto checked = configured_path(settings, std::string("ModelPaths.") + file.path_setting,
                                              dir ? std::optional{*dir / file.name} : std::nullopt);
-        if (!legacy_qwen || !updated_runtime) {
+        if (!legacy_qwen) {
             if (!checked || checked->empty()) return false;
             checked_files.push_back(*checked);
         }
@@ -468,12 +468,9 @@ std::vector<ModelEntry> installed_model_choices(std::wstring_view root) {
     const auto config_text = read_file_text((root_path / L"config_server.py").native()).value_or("");
     const auto settings = read_model_path_settings(config_text);
     const auto base = configured_path(settings, "ModelPaths.model_dir", L"models");
-    std::error_code error;
-    const bool updated_runtime = fs::is_regular_file(root_path / L"core/server/engines/windows_models.py", error);
     for (const auto& model : kWindowsModels) {
-        if (model_files_ready(model, root_path, base, settings, updated_runtime)) {
-            const std::wstring_view id(model.id);
-            result.push_back({!updated_runtime && id == L"qwen_asr:legacy" ? L"qwen_asr" : model.id, model.label});
+        if (model_files_ready(model, root_path, base, settings)) {
+            result.push_back({model.id, model.label});
         }
     }
     return result;

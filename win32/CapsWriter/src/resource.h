@@ -3,6 +3,7 @@
 
 // Icon resource ID (used in PreRegisterClass + window class).
 #define IDI_CAPSWRITER_ICON          1
+#define IDR_CAPSWRITER_RUNTIME      501
 
 // App-specific command IDs - 120+ to avoid Win32++ conflicts.
 #define ID_CAPSWITER_OPEN_LOG       120

@@ -1,0 +1,3 @@
+#pragma once
+
+#cmakedefine CAPSWRITER_RUNTIME_SHA256 "@CAPSWRITER_RUNTIME_SHA256@"

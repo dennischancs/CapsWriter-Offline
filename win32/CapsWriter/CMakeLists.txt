@@ -30,11 +30,24 @@ configure_file(
     @ONLY
 )
 
+set(CAPSWRITER_RUNTIME_PAYLOAD "" CACHE FILEPATH "Archive embedded in the standalone GUI")
+if(CAPSWRITER_RUNTIME_PAYLOAD)
+    get_filename_component(runtime_payload "${CAPSWRITER_RUNTIME_PAYLOAD}" ABSOLUTE)
+    if(NOT EXISTS "${runtime_payload}" OR IS_DIRECTORY "${runtime_payload}")
+        message(FATAL_ERROR "CAPSWRITER_RUNTIME_PAYLOAD must identify a runtime archive")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${runtime_payload}")
+    file(SHA256 "${runtime_payload}" CAPSWRITER_RUNTIME_SHA256)
+    configure_file("${runtime_payload}" generated/capswriter_runtime.pak COPYONLY)
+endif()
+configure_file(cmake/capswriter_runtime.h.in generated/capswriter_runtime.h @ONLY)
+
 add_executable(capswriter WIN32
     src/main.cpp
     src/resource.rc
     src/app/capswriter_app.cpp
     src/app/install_paths.cpp
+    src/app/bundled_runtime.cpp
 
     src/window/main_frame.cpp
     src/window/log_view.cpp
@@ -67,6 +80,8 @@ target_link_libraries(capswriter PRIVATE
     ws2_32        # Winsock (tcpPortOpen probe)
     shlwapi       # Path helpers
     windowsapp    # Windows.Data.Json
+    cabinet       # Runtime archive decompression
+    bcrypt        # Runtime archive SHA-256
 )
 
 # resource.rc embeds the manifest for visual styles and per-monitor DPI.

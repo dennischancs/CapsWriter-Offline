@@ -831,7 +831,7 @@ void CMainFrame::BeginConfigOperation(std::optional<ConfigFields> edited) {
     auto* app = CapsWriterApp::GetInstance();
     if (!app || config_operation_.valid()) return;
     const auto& paths = app->paths();
-    ConfigBridge bridge(paths.root_dir, paths.python_exe);
+    ConfigBridge bridge(paths.root_dir, paths.runtime_exe);
     config_requested_ = true;
     config_saving_ = edited.has_value();
     if (!SetTimer(kConfigTimerId, 75, nullptr)) {

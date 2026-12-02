@@ -69,13 +69,11 @@ int wmain(int argc, wchar_t** argv) {
         return false;
     };
 
-    install_sensevoice(flat_sensevoice);
-    install_funasr(flat_funasr);
     make_file(L"models/mlx/Fun-ASR-Nano-2512/model.safetensors");
     make_file(L"models/Qwen3-ASR/Qwen3-ASR-0.6B/qwen3_asr_llm.gguf");
     install_sensevoice(bundled_sensevoice, "");
     if (!installed_model_choices(scratch.native()).empty()) {
-        std::cerr << "Incomplete files, MLX models or unconfigured flat models appeared as installed\n";
+        std::cerr << "Incomplete files or MLX models appeared as installed\n";
         return 1;
     }
 
@@ -93,19 +91,13 @@ int wmain(int argc, wchar_t** argv) {
         "    model_dir = Path() / 'models'\n"
         "    sensevoice_dir = model_dir / 'SenseVoice-Small' / 'Sensevoice-Small-ONNX'\n"
         "    fun_asr_nano_gguf_dir = model_dir / 'Fun-ASR-Nano' / 'Fun-ASR-Nano-GGUF'\n");
-    const auto models = installed_model_choices(scratch.native());
-    if (models.size() != 3 || models[0].id != L"sensevoice" || models[1].id != L"fun_asr_nano" ||
-        models[2].id != L"qwen_asr") {
-        std::cerr << "The expected nested Windows models are missing\n";
-        return 1;
-    }
-    if (resolve_default_model(scratch.native(), models) != L"qwen_asr") {
-        std::cerr << "A macOS MLX preference affected the Windows default model\n";
-        return 1;
-    }
+    if (!check({L"sensevoice", L"fun_asr_nano", L"qwen_asr:1.7b-6bit", L"qwen_asr:legacy", L"qwen_asr:0.6b-mxfp4"},
+               L"qwen_asr", "quantized models on an untouched v2.6 install")) return 1;
 
     fs::remove_all(scratch / bundled_sensevoice);
     fs::remove_all(scratch / bundled_funasr);
+    install_sensevoice(flat_sensevoice);
+    install_funasr(flat_funasr);
     make_file(L"config_server.py", "class ServerConfig:\n"
         "    # model_type = 'qwen_asr'\n"
         "    model_type = 'sensevoice'\n\n"
@@ -113,18 +105,9 @@ int wmain(int argc, wchar_t** argv) {
         "    model_dir = Path() / 'models'\n"
         "    sensevoice_dir = model_dir / 'SenseVoice-Small'\n"
         "    fun_asr_nano_gguf_dir = model_dir / \"Fun-ASR-Nano\" # flat v2.6 installation\n");
-    const auto legacy_models = installed_model_choices(scratch.native());
-    if (legacy_models.size() != 3 || legacy_models[0].id != L"sensevoice" ||
-        legacy_models[1].id != L"fun_asr_nano" || legacy_models[2].id != L"qwen_asr") {
-        std::cerr << "The expected configured flat Windows models are missing\n";
-        return 1;
-    }
-    if (resolve_default_model(scratch.native(), legacy_models) != L"sensevoice") {
-        std::cerr << "The configured SenseVoice default was not retained\n";
-        return 1;
-    }
+    if (!check({L"sensevoice", L"fun_asr_nano", L"qwen_asr:1.7b-6bit", L"qwen_asr:legacy", L"qwen_asr:0.6b-mxfp4"},
+               L"sensevoice", "configured flat v2.6 model directories")) return 1;
 
-    make_file(L"core/server/engines/windows_models.py");
     const fs::path override_root = L"自定义 模型";
     const auto relative = [&](const fs::path& model) { return override_root / model.lexically_relative(L"models"); };
     install_sensevoice(relative(flat_sensevoice));
@@ -160,7 +143,6 @@ int wmain(int argc, wchar_t** argv) {
     fs::remove_all(scratch / relative(mxfp4));
     if (!check({L"sensevoice", L"fun_asr_nano"}, L"sensevoice", "non-Qwen fallback")) return 1;
 
-    const auto runtime_marker = L"core/server/engines/windows_models.py";
     const fs::path custom_qwen = L"自选 #模型/旧版";
     make_file(custom_qwen / L"前端.onnx");
     make_file(custom_qwen / L"后端.onnx");
@@ -186,13 +168,9 @@ int wmain(int argc, wchar_t** argv) {
         make_file(L"config_server.py", config + std::string(decoder) + "\r\n");
     };
     configure_custom_qwen("ModelPaths.qwen3_asr_gguf_llm_decode.name");
-    if (!check({L"qwen_asr:legacy"}, L"qwen_asr", "updated runtime with renamed Qwen files")) return 1;
-    fs::remove(scratch / runtime_marker);
-    if (!check({L"qwen_asr"}, L"qwen_asr", "legacy runtime with renamed Qwen files")) return 1;
+    if (!check({L"qwen_asr:legacy"}, L"qwen_asr", "renamed Qwen files")) return 1;
     configure_custom_qwen("'不存在.gguf'");
-    if (!check({}, L"", "legacy runtime with missing engine file")) return 1;
-    make_file(runtime_marker);
-    if (!check({}, L"", "updated runtime with missing engine file")) return 1;
+    if (!check({}, L"", "missing engine file")) return 1;
     configure_custom_qwen("os.getenv('NON_LITERAL')");
     if (!check({}, L"", "unresolved model path expressions")) return 1;
 
