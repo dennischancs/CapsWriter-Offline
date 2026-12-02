@@ -14,7 +14,7 @@ if __name__ == '__main__':
     freeze_support()
     if sys.platform == 'win32':
         from config_server import ServerConfig
-        from core.tools.windows_server_guard import port_is_available, server_port_guard
+        from capswriter_windows_server_guard import port_is_available, server_port_guard
 
         with server_port_guard(ServerConfig.port) as allowed:
             if not allowed:

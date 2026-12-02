@@ -703,7 +703,7 @@ def windows_install_server(process, root):
 
 
 def _windows_starting_server(port):
-    from core.tools.windows_server_guard import server_port_mutex_name
+    from capswriter_windows_server_guard import server_port_mutex_name
     import win32api
     import win32event
     import pywintypes
@@ -815,7 +815,7 @@ def launch_server(command, log_handle, port=None):
     options = {'cwd': str(ROOT), 'stdout': log_handle, 'stderr': subprocess.STDOUT}
     if os.name != 'nt':
         return subprocess.Popen(command, start_new_session=True, **options)
-    from core.tools.windows_server_job import launch_server_job
+    from capswriter_windows_server_job import launch_server_job
     if not getattr(sys, 'frozen', False):
         return launch_server_job(command, log_handle, ROOT, port)
 
@@ -1109,7 +1109,7 @@ def _terminate_windows_process(pid, started_ms, port, *, stop_legacy_workers=Fal
         created = _windows_creation_ticks(handle)
         if _windows_epoch_ms(created) != started_ms:
             return False
-        from core.tools.windows_server_job import terminate_server_job
+        from capswriter_windows_server_job import terminate_server_job
         if not terminate_server_job(port, handle):
             if stop_legacy_workers:
                 return _terminate_windows_legacy_tree(pid, handle, created)

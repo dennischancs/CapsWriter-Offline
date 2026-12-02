@@ -28,6 +28,13 @@ def main(package):
             shutil.copyfile(package / filename, helper_dir / filename)
         for filename in ('config_client.py', 'config_server.py'):
             shutil.copyfile(source / filename, root / filename)
+        # A legacy installation provides its own core package, but it does
+        # not include the Windows server management modules from this update.
+        legacy_tools = root / 'core' / 'tools'
+        legacy_tools.mkdir(parents=True)
+        (root / 'core' / '__init__.py').touch()
+        (legacy_tools / '__init__.py').touch()
+        shutil.copyfile(source / 'core' / 'tools' / 'progress_log.py', legacy_tools / 'progress_log.py')
 
         config = helper_dir / 'config_form.exe'
         initial = json.loads(run([config, 'dump'], root))
@@ -53,7 +60,16 @@ def main(package):
         result = run([batch, '--install-root', str(root), str(root), '--dry-run'], root)
         if '待转录 1 个' not in result or '录音 样本.wav' not in result:
             raise RuntimeError(f'Packaged batch did not scan the Unicode path\n{result}')
-    print('Packaged helpers passed config dump/apply, configured port probe and Unicode folder scan.')
+
+        with socket.socket() as vacant:
+            vacant.bind(('127.0.0.1', port))
+            cold = subprocess.run(
+                [batch, '--install-root', str(root), '--prepare', '--model', 'sensevoice'],
+                cwd=root, capture_output=True, encoding='utf-8', timeout=35,
+            )
+            if cold.returncode != 1 or '旁边没有可执行的 start_server' not in cold.stdout:
+                raise RuntimeError(f'Packaged batch could not prepare a legacy install\n{cold.stdout}\n{cold.stderr}')
+    print('Packaged helpers passed config dump/apply, port probe, Unicode scan, and legacy startup preflight.')
 
 
 if __name__ == '__main__':

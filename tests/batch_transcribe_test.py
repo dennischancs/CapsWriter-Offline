@@ -251,7 +251,7 @@ class WindowsModelSwitchTest(unittest.TestCase):
         import win32con
         import win32event
 
-        from core.tools.windows_server_job import terminate_server_job
+        from capswriter_windows_server_job import terminate_server_job
 
         with tempfile.TemporaryDirectory(prefix='CapsWriter 批量 ') as temp:
             root = Path(temp)
