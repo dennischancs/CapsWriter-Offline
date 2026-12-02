@@ -2,7 +2,7 @@
 
 CapsWriter 的 Windows 图形界面支持 Qwen3-ASR 1.7B 6bit 和 0.6B MXFP4。两个模型包都包含 INT4 ONNX 编码器和 GGUF 解码器。0.6B 解码器的 197 个权重矩阵采用 MXFP4，词元嵌入表采用 Q4_K，以适配官方 v2.6 完整包的 GGUF 读取器。1.7B 解码器采用 llama.cpp 的 Q6_K 量化。
 
-将模型包内的 `Qwen3-ASR-1.7B-6bit` 或 `Qwen3-ASR-0.6B-MXFP4` 文件夹放到安装目录的 `models/Qwen3-ASR/`，然后在批量转录页点「刷新」。每个文件夹应直接包含 `qwen3_asr_encoder_frontend.onnx`、`qwen3_asr_encoder_backend.onnx` 和 `qwen3_asr_llm.gguf`。生成带时间轴的字幕时，还需要在同一安装目录下按 Windows 安装说明放置 Qwen3-ForcedAligner。
+从下方链接下载源权重并生成所需规格，然后将 `Qwen3-ASR-1.7B-6bit` 或 `Qwen3-ASR-0.6B-MXFP4` 文件夹放到安装目录的 `models/Qwen3-ASR/`，在批量转录页点「刷新」。每个文件夹应直接包含 `qwen3_asr_encoder_frontend.onnx`、`qwen3_asr_encoder_backend.onnx` 和 `qwen3_asr_llm.gguf`。生成带时间轴的字幕时，还需要在同一安装目录下按 Windows 安装说明放置 Qwen3-ForcedAligner。
 
 ## GPU 实测
 
@@ -18,7 +18,7 @@ CapsWriter 的 Windows 图形界面支持 Qwen3-ASR 1.7B 6bit 和 0.6B MXFP4。�
 
 ## 模型来源
 
-[Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) 按 Apache 2.0 许可提供。每个模型 ZIP 附带原模型许可、权重来源、量化参数和文件校验值。GGUF 解码器从 `ggml-org` 发布的 BF16 权重重新量化。ONNX 编码器取自 HaujetZhao 发布的 Qwen3-ASR-GGUF 模型包，`models` 标签对应提交 `3917d4bf7d728f18f4b2ac47632aac32f7bc1a72`。
+[Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) 按 Apache 2.0 许可提供。GGUF 解码器从 `ggml-org` 发布的 BF16 权重重新量化。ONNX 编码器取自 HaujetZhao 发布的 Qwen3-ASR-GGUF 模型包，`models` 标签对应提交 `3917d4bf7d728f18f4b2ac47632aac32f7bc1a72`。
 
 | 来源 | SHA-256 |
 | --- | --- |

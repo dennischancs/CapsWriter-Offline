@@ -1,2 +1,5 @@
-所有模型请前往此处下载：
+原版模型下载：
 https://github.com/HaujetZhao/CapsWriter-Offline/releases/tag/models
+
+Windows Qwen3-ASR 1.7B 6bit 和 0.6B MXFP4 的源权重下载、生成命令及安装目录：
+https://github.com/dennischancs/CapsWriter-Offline/blob/win/docs/windows-qwen-models.md

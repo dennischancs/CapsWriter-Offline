@@ -37,7 +37,7 @@ GUI 更新 ZIP 内的可执行文件是 `CapsWriter.exe`。官方完整包继续
 
 每个目录下应直接包含 `qwen3_asr_encoder_frontend.onnx`、`qwen3_asr_encoder_backend.onnx` 和 `qwen3_asr_llm.gguf`。使用 Qwen 生成带时间轴的字幕时，还需安装 [Qwen3-ForcedAligner 0.6B](https://github.com/HaujetZhao/CapsWriter-Offline/releases/tag/models)，放在 `models/Qwen3-ForcedAligner/Qwen3-ForcedAligner-0.6B/`。Paraformer 还需要 Punct-CT-Transformer 标点模型。
 
-新增权重的来源、量化方法和校验值见[模型说明](windows-qwen-models.md)。
+新增规格的上游下载地址、生成命令和源文件校验值见[模型说明](windows-qwen-models.md)。
 
 批量转录页的「自动（优先使用后台服务）」会先使用已有的 CapsWriter 服务。需要启动 Qwen 服务时，自动规格依次查找 1.7B 6bit、原版 1.7B 和 0.6B MXFP4。也可从下拉框选择已安装的模型，由本机同一安装的服务端在转录时切换。设置页可以保存默认模型。
 
