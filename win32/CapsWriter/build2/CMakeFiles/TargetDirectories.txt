@@ -1,3 +1,0 @@
-D:/Users/dennis/Documents/GitHub/CapsWriter-Offline/win32/CapsWriter/build2/CMakeFiles/capswriter.dir
-D:/Users/dennis/Documents/GitHub/CapsWriter-Offline/win32/CapsWriter/build2/CMakeFiles/ALL_BUILD.dir
-D:/Users/dennis/Documents/GitHub/CapsWriter-Offline/win32/CapsWriter/build2/CMakeFiles/ZERO_CHECK.dir
