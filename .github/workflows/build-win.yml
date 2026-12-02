@@ -28,6 +28,8 @@ jobs:
       - name: Install Python dependencies
         run: python -m pip install -r requirements-win-gui.txt
       - name: Test Windows batch backend
+        env:
+          PYTHONIOENCODING: utf-8
         run: python -X utf8 -m unittest discover -s tests -p "*_test.py" -v
       - name: Build supplementary GUI package
         shell: pwsh
