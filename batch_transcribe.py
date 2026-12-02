@@ -39,7 +39,7 @@ import tempfile
 import threading
 import time
 from datetime import datetime
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
@@ -762,7 +762,7 @@ def is_loopback(host):
         return False
 
 
-def stop_windows_server(host, port):
+def stop_windows_server(host, port, *, stop_legacy_workers=False):
     if not is_loopback(host):
         raise RuntimeError(f'无法自动重启远程服务端 {host}:{port}。请在服务端更换模型。')
 
@@ -776,17 +776,17 @@ def stop_windows_server(host, port):
             raise RuntimeError(f'{host}:{port} 由其他程序或安装目录占用。请在对应服务端更换模型。')
         return
     for row in owned:
-        if not _terminate_windows_process(row['Pid'], row['Started'], port):
+        if not _terminate_windows_process(row['Pid'], row['Started'], port, stop_legacy_workers=stop_legacy_workers):
             raise RuntimeError(f'未能停止端口 {port} 上的服务端，请在服务端更换模型。')
 
 
-def restart_running_server():
+def restart_running_server(*, stop_legacy_workers=False):
     """结束本地服务端并等待配置端口释放。下一轮 ensure_server 会按新模型拉起。"""
     host, port = server_endpoint()
     if not server_is_up(host, port, timeout=0.4):
         return
     if os.name == 'nt':
-        stop_windows_server(host, port)
+        stop_windows_server(host, port, stop_legacy_workers=stop_legacy_workers)
     else:
         for pid in listener_pids(port):
             if pid == os.getpid():
@@ -808,7 +808,7 @@ def restart_server_for_model(start: bool):
         if server_is_up(host, port, timeout=0.4):
             raise RuntimeError(f'切换模型需要重启 {host}:{port}。请勾选启动服务端后重试。')
         return
-    restart_running_server()
+    restart_running_server(stop_legacy_workers=True)
 
 
 def launch_server(command, log_handle, port=None):
@@ -1028,27 +1028,93 @@ def stop_prepared_windows_server(identity):
             return
 
 
-def _terminate_windows_process(pid, started_ms, port):
-    import _winapi
+def _windows_creation_ticks(handle):
     import ctypes
     from ctypes import wintypes
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
-    kernel.GetProcessTimes.restype = wintypes.BOOL
+
+    created, exited, system, user = (wintypes.FILETIME() for _ in range(4))
+    get_times = ctypes.WinDLL('kernel32', use_last_error=True).GetProcessTimes
+    get_times.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    get_times.restype = wintypes.BOOL
+    if not get_times(handle, created, exited, system, user):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return (created.dwHighDateTime << 32) | created.dwLowDateTime
+
+
+def _windows_epoch_ms(ticks):
+    return ticks // 10000 - 11644473600000
+
+
+def _terminate_windows_legacy_tree(pid, handle, created):
+    import _winapi
+
+    rows = _windows_process_rows('Get-CimInstance Win32_Process -ErrorAction Stop')
+    if not any(row['Pid'] == pid and row.get('Started') == _windows_epoch_ms(created) for row in rows):
+        return False
+
+    children = {}
+    for row in rows:
+        if isinstance(row.get('Started'), int):
+            children.setdefault(row['Parent'], []).append(row)
+
+    with ExitStack() as cleanup:
+        # Open and verify each process before stopping anything. Keep the handles
+        # until all waits finish so a recycled PID cannot refer to another process.
+        verified = [(pid, handle, created)]
+        seen = {pid, os.getpid()}
+        for parent, _, parent_created in verified:
+            for row in children.get(parent, []):
+                child, started = row['Pid'], row['Started']
+                if child <= 1 or child in seen or started < _windows_epoch_ms(parent_created):
+                    continue
+                seen.add(child)
+                try:
+                    child_handle = _winapi.OpenProcess(_WINDOWS_STOP_ACCESS, False, child)
+                except OSError as exc:
+                    if exc.winerror == 87:  # ERROR_INVALID_PARAMETER: process already exited
+                        continue
+                    raise
+                cleanup.callback(_winapi.CloseHandle, child_handle)
+                child_created = _windows_creation_ticks(child_handle)
+                if child_created >= parent_created and _windows_epoch_ms(child_created) == started:
+                    verified.append((child, child_handle, child_created))
+
+        for _, target, _ in verified:
+            try:
+                _winapi.TerminateProcess(target, 1)
+            except OSError:
+                if _winapi.WaitForSingleObject(target, 0) != _winapi.WAIT_OBJECT_0:
+                    raise
+
+        deadline = time.monotonic() + 5
+        return all(
+            _winapi.WaitForSingleObject(target, int(max(0, deadline - time.monotonic()) * 1000))
+            == _winapi.WAIT_OBJECT_0
+            for _, target, _ in verified
+        )
+
+
+# PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+_WINDOWS_STOP_ACCESS = 0x0001 | 0x1000 | 0x100000
+
+
+def _terminate_windows_process(pid, started_ms, port, *, stop_legacy_workers=False):
+    import _winapi
+
     try:
-        # PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, plus wait access.
-        handle = _winapi.OpenProcess(0x0001 | 0x1000 | _winapi.SYNCHRONIZE, False, pid)
+        handle = _winapi.OpenProcess(_WINDOWS_STOP_ACCESS, False, pid)
     except OSError:
         return False
     try:
-        created, exited, system, user = (wintypes.FILETIME() for _ in range(4))
-        if kernel.GetProcessTimes(handle, created, exited, system, user):
-            ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
-            if ticks // 10000 - 11644473600000 == started_ms:
-                from core.tools.windows_server_job import terminate_server_job
-                if not terminate_server_job(port, handle):
-                    _winapi.TerminateProcess(handle, 1)
-                return _winapi.WaitForSingleObject(handle, 5000) == _winapi.WAIT_OBJECT_0
+        created = _windows_creation_ticks(handle)
+        if _windows_epoch_ms(created) != started_ms:
+            return False
+        from core.tools.windows_server_job import terminate_server_job
+        if not terminate_server_job(port, handle):
+            if stop_legacy_workers:
+                return _terminate_windows_legacy_tree(pid, handle, created)
+            _winapi.TerminateProcess(handle, 1)
+        return _winapi.WaitForSingleObject(handle, 5000) == _winapi.WAIT_OBJECT_0
     except OSError:
         pass  # It may have exited between checking its creation time and stopping it.
     finally:

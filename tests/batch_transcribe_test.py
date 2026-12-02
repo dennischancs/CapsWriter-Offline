@@ -447,6 +447,68 @@ class WindowsModelSwitchTest(unittest.TestCase):
                     process.wait(timeout=5)
                 process.stdout.close()
 
+    def test_explicit_model_switch_stops_only_the_legacy_listener_and_its_workers(self):
+        import win32api
+        import win32con
+        import win32event
+
+        worker = (
+            "import subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(40)'])\n"
+            "print(child.pid, flush=True)\n"
+            "time.sleep(40)\n"
+        )
+        server = (
+            "import socket, subprocess, sys, time\n"
+            "with socket.socket() as listener:\n"
+            "    listener.bind(('127.0.0.1', 0))\n"
+            "    listener.listen()\n"
+            f"    worker = subprocess.Popen([sys.executable, '-c', {worker!r}], stdout=subprocess.PIPE, text=True)\n"
+            "    print(listener.getsockname()[1], worker.pid, worker.stdout.readline().strip(), flush=True)\n"
+            "    time.sleep(40)\n"
+        )
+        with tempfile.TemporaryDirectory(prefix='CapsWriter 旧版子进程 ') as temp:
+            root = Path(temp).resolve()
+            script = root / 'start_server.py'
+            script.write_text(server, encoding='utf-8')
+
+            @contextlib.contextmanager
+            def start_legacy():
+                with subprocess.Popen(
+                    [sys._base_executable, str(script)], stdout=subprocess.PIPE, text=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                ) as process, contextlib.ExitStack() as cleanup:
+                    handles = []
+                    try:
+                        port, *pids = map(int, process.stdout.readline().split())
+                        self.assertEqual(len(pids), 2)
+                        for pid in pids:
+                            handle = win32api.OpenProcess(win32con.SYNCHRONIZE | win32con.PROCESS_TERMINATE, False, pid)
+                            cleanup.callback(handle.Close)
+                            handles.append(handle)
+                        yield ('127.0.0.1', port), process, handles
+                    finally:
+                        for handle in handles:
+                            if win32event.WaitForSingleObject(handle, 0) == win32event.WAIT_TIMEOUT:
+                                win32api.TerminateProcess(handle, 1)
+                                win32event.WaitForSingleObject(handle, 5000)
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait(timeout=5)
+
+            with start_legacy() as (endpoint, listener, workers), start_legacy() as (other, other_listener, other_workers):
+                with patch.object(batch, 'ROOT', root), patch.object(batch, 'server_endpoint', return_value=endpoint):
+                    batch.restart_server_for_model(start=True)
+                listener.wait(timeout=5)
+                self.assertFalse(batch.server_is_up(*endpoint))
+                for handle in workers:
+                    self.assertEqual(win32event.WaitForSingleObject(handle, 0), win32event.WAIT_OBJECT_0)
+
+                self.assertIsNone(other_listener.poll())
+                self.assertTrue(batch.server_is_up(*other))
+                for handle in other_workers:
+                    self.assertEqual(win32event.WaitForSingleObject(handle, 0), win32event.WAIT_TIMEOUT)
+
 
 class BatchPathTest(unittest.TestCase):
     def test_cli_lists_unicode_media_in_folder(self):
