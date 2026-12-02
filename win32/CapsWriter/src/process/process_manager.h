@@ -54,6 +54,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> process_ended_{false};
     HANDLE h_process_ = nullptr;
+    HANDLE h_job_ = nullptr;
     HANDLE h_pipe_read_  = nullptr;
     HANDLE h_pipe_write_ = nullptr;
     int    pid_ = 0;

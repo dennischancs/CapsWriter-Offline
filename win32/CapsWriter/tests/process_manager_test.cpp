@@ -41,6 +41,12 @@ struct Observation {
                !lines.empty() && lines.front() == expected;
     }
 
+    std::string FirstLine() {
+        std::unique_lock lock(mutex);
+        ready.wait_for(lock, 5s, [this] { return !lines.empty() || exit.has_value(); });
+        return lines.empty() ? std::string{} : lines.front();
+    }
+
     bool WaitForExit(int expected_code, const std::vector<std::string>& expected_lines) {
         std::unique_lock lock(mutex);
         return ready.wait_for(lock, 5s, [this] { return exit.has_value(); }) &&
@@ -74,6 +80,20 @@ int wmain(int argc, wchar_t** argv) {
         ::Sleep(15000);
         return 29;
     }
+    if (argc > 1 && std::wstring_view(argv[1]) == L"--hold-with-child") {
+        if (argc != 3 || GetEnvironmentVariableW(L"CAPSWRITER_GUI_TASK_JOB", nullptr, 0) != 2) return 5;
+        std::wstring command = L"\"" + std::wstring(argv[2]) + L"\" --hold";
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION child{};
+        if (!CreateProcessW(argv[2], command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                            nullptr, nullptr, &startup, &child)) return 6;
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+        std::cout << child.dwProcessId << std::endl;
+        ::Sleep(15000);
+        return 30;
+    }
     if (argc > 1 && std::wstring_view(argv[1]) == L"--legacy-progress") {
         constexpr std::string_view updates =
             "    发送进度：0.00s / 12.00s\r    发送进度：12.00s / 12.00s\r\n"
@@ -93,7 +113,7 @@ int wmain(int argc, wchar_t** argv) {
     const ProcessConfig hold{executable, L"", {L"--hold"}};
     const ProcessConfig legacy{executable, L"", {L"--legacy-progress"}};
     const std::vector<std::string> echo_lines{"verified argv", "final line without newline"};
-    Observation first, stopped, restarted, legacy_log;
+    Observation first, stopped, restarted, legacy_log, tree;
     ProcessManager process;
 
     if (!process.Start(echo, first.OnLine(), first.OnExit()) ||
@@ -115,5 +135,18 @@ int wmain(int argc, wchar_t** argv) {
         !legacy_log.WaitForExit(0, {"    发送进度：0.00s / 12.00s", "    发送进度：12.00s / 12.00s",
                                   "    转录进度: 12.00s", "final line without newline"})) {
         return Fail("Carriage-return progress did not arrive as individual UTF-8 records");
+    }
+    if (!process.Start({executable, L"", {L"--hold-with-child", executable}}, tree.OnLine(), tree.OnExit())) {
+        return Fail("The process tree did not start");
+    }
+    const std::string child_line = tree.FirstLine();
+    if (child_line.empty()) return Fail("The task did not report its child PID");
+    const DWORD child_pid = std::stoul(child_line);
+    HANDLE child = OpenProcess(SYNCHRONIZE, FALSE, child_pid);
+    if (!child) return Fail("The reported child was not alive");
+    const bool stopped_tree = process.Stop(3000) && WaitForSingleObject(child, 3000) == WAIT_OBJECT_0;
+    CloseHandle(child);
+    if (!stopped_tree || !tree.WaitForExit(1, {child_line})) {
+        return Fail("Stopping a task must terminate its child and report the task exit");
     }
 }

@@ -1,11 +1,7 @@
 #include "process/process_manager.h"
-#include <sstream>
 #include <string>
 #include <string_view>
-#include <tlhelp32.h>
 #include <algorithm>
-#include <unordered_map>
-#include <cwctype>
 #include <chrono>
 
 namespace {
@@ -28,71 +24,31 @@ void append_quoted_arg(std::wstring& command, std::wstring_view argument) {
     command.push_back(L'"');
 }
 
-// Recursively collect all descendant PIDs of `root_pid` via CreateToolhelp32Snapshot.
-// Returns pids whose parent chain eventually leads back to root_pid.
-// Also filters out processes whose exe name contains "start_server" (case-insensitive).
-// Swift equivalent: ShellCore.transcriptionStopPids + keepsServerProcess.
-std::vector<DWORD> collect_descendant_pids(DWORD root_pid) {
-    std::vector<PROCESSENTRY32W> all;
-    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (hSnap == INVALID_HANDLE_VALUE) return {};
-
-    PROCESSENTRY32W pe = {};
-    pe.dwSize = sizeof(pe);
-    if (Process32FirstW(hSnap, &pe)) {
-        do {
-            all.push_back(pe);
-        } while (Process32NextW(hSnap, &pe));
-    }
-    CloseHandle(hSnap);
-
-    // Build lookup: pid → parent_pid.
-    std::unordered_map<DWORD, DWORD> parent_of;
-    std::unordered_map<DWORD, std::wstring> exe_name_of;
-    for (auto& e : all) {
-        parent_of[e.th32ProcessID] = e.th32ParentProcessID;
-        exe_name_of[e.th32ProcessID] = e.szExeFile;
-    }
-
-    // Walk chain up from each pid; if we reach root_pid → descendant.
-    auto is_descendant = [&](DWORD pid) -> bool {
-        DWORD cur = pid;
-        int guard = 0;
-        while (cur != 0 && guard++ < 100) {
-            if (cur == root_pid) return true;
-            auto it = parent_of.find(cur);
-            if (it == parent_of.end()) return false;
-            cur = it->second;
+std::wstring helper_environment() {
+    constexpr std::wstring_view marker = L"CAPSWRITER_GUI_TASK_JOB=";
+    wchar_t* source = GetEnvironmentStringsW();
+    if (!source) return {};
+    std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> env(source, FreeEnvironmentStringsW);
+    std::wstring block;
+    bool inserted = false;
+    for (auto entry = source; *entry;) {
+        const std::wstring_view current(entry);
+        entry += current.size() + 1;
+        const int length = static_cast<int>(std::min(current.size(), marker.size()));
+        const auto order = CompareStringOrdinal(current.data(), length, marker.data(),
+                                                static_cast<int>(marker.size()), TRUE);
+        if (!inserted && order != CSTR_LESS_THAN) {
+            block.append(marker);
+            block.append(L"1", 2);
+            inserted = true;
         }
-        return false;
-    };
-
-    auto is_start_server = [&](DWORD pid) -> bool {
-        auto it = exe_name_of.find(pid);
-        if (it == exe_name_of.end()) return false;
-        std::wstring name = it->second;
-        std::transform(name.begin(), name.end(), name.begin(),
-            [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
-        return name.find(L"start_server") != std::wstring::npos;
-    };
-
-    std::vector<DWORD> result;
-    for (auto& [pid, pp] : parent_of) {
-        if (pid == root_pid) continue;  // skip root itself (we have h_process_ for that)
-        if (is_descendant(pid) && !is_start_server(pid)) {
-            result.push_back(pid);
-        }
+        if (order != CSTR_EQUAL) block.append(current.data(), current.size() + 1);
     }
-    return result;
-}
-
-// Terminate a pid without requiring PROCESS_QUERY_LIMITED_INFORMATION + PROCESS_TERMINATE.
-// Ignores access errors — best effort.
-void terminate_pid(DWORD pid, UINT exit_code = 1) {
-    HANDLE h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!h) return;
-    TerminateProcess(h, exit_code);
-    CloseHandle(h);
+    if (!inserted) {
+        block.append(marker);
+        block.append(L"1", 2);
+    }
+    return block;  // c_str() supplies the second terminating NUL.
 }
 
 } // namespace
@@ -109,6 +65,7 @@ void ProcessManager::CloseAll() {
     if (h_pipe_read_)  { CloseHandle(h_pipe_read_);  h_pipe_read_  = nullptr; }
     if (h_pipe_write_) { CloseHandle(h_pipe_write_); h_pipe_write_ = nullptr; }
     if (h_process_)    { CloseHandle(h_process_);    h_process_    = nullptr; }
+    if (h_job_)        { CloseHandle(h_job_);        h_job_ = nullptr; }
     pid_ = 0;
 }
 
@@ -121,6 +78,19 @@ bool ProcessManager::Start(const ProcessConfig& cfg, OutputCb on_line, ExitCb on
     on_line_ = std::move(on_line);
     on_exit_ = std::move(on_exit);
 
+    auto environment = helper_environment();
+    if (environment.empty()) return false;
+    h_job_ = CreateJobObjectW(nullptr, nullptr);
+    if (!h_job_) return false;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    // The Python helper controls server startup in a separate job until the
+    // ready server takes ownership. Ordinary task children stay in this job.
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    if (!SetInformationJobObject(h_job_, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        CloseAll();
+        return false;
+    }
+
     // ---- Create anonymous pipe (inheritable handles so child can write).
     SECURITY_ATTRIBUTES sa = {};
     sa.nLength = sizeof(sa);
@@ -128,7 +98,10 @@ bool ProcessManager::Start(const ProcessConfig& cfg, OutputCb on_line, ExitCb on
     sa.lpSecurityDescriptor = nullptr;
 
     HANDLE read_side = nullptr, write_side = nullptr;
-    if (!CreatePipe(&read_side, &write_side, &sa, 0)) return false;
+    if (!CreatePipe(&read_side, &write_side, &sa, 0)) {
+        CloseAll();
+        return false;
+    }
     // Tell system not to inherit the read side back into our main thread handle table —
     // we'll read from the one we keep.
     SetHandleInformation(read_side, HANDLE_FLAG_INHERIT, 0);
@@ -141,24 +114,29 @@ bool ProcessManager::Start(const ProcessConfig& cfg, OutputCb on_line, ExitCb on
         append_quoted_arg(cmd, arg);
     }
 
-    STARTUPINFOW si = {};
-    si.cb = sizeof(si);
-    si.dwFlags     = STARTF_USESTDHANDLES;
-    si.hStdInput   = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput  = write_side;
-    si.hStdError   = write_side;  // merge stderr into stdout
+    SIZE_T attribute_size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attribute_size);
+    std::vector<unsigned char> attributes(attribute_size);
+    STARTUPINFOEXW si{};
+    si.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data());
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.StartupInfo.hStdOutput = write_side;
+    si.StartupInfo.hStdError = write_side;
 
-    PROCESS_INFORMATION pi = {};
-
-    bool created = CreateProcessW(
-        nullptr, cmd.data(),
-        nullptr, nullptr,
-        TRUE,  // inherit handles → critical for pipe write side
-        CREATE_NO_WINDOW,  // Results are displayed in the GUI.
-        nullptr,
-        cfg.working_dir.empty() ? nullptr : cfg.working_dir.c_str(),
-        &si, &pi
-    ) != FALSE;
+    PROCESS_INFORMATION pi{};
+    bool created = false;
+    if (attribute_size && InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &attribute_size)) {
+        if (UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                                      &h_job_, sizeof(h_job_), nullptr, nullptr)) {
+            created = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                environment.data(), cfg.working_dir.empty() ? nullptr : cfg.working_dir.c_str(),
+                &si.StartupInfo, &pi) != FALSE;
+        }
+        DeleteProcThreadAttributeList(si.lpAttributeList);
+    }
 
     // Write side must be closed in parent immediately so the read end
     // can detect EOF when the child exits.
@@ -229,6 +207,8 @@ void ProcessManager::WaitThread() {
 
     DWORD exit_code = 0;
     GetExitCodeProcess(h_process_, &exit_code);
+    // A helper that exits normally can leave task children behind.
+    TerminateJobObject(h_job_, 1);
 
     // A long-lived child can still hold the write end after the main child exits.
     process_ended_.store(true);
@@ -246,12 +226,7 @@ bool ProcessManager::Stop(int timeout_ms) {
 }
 
 void ProcessManager::Kill() {
-    if (!h_process_ || WaitForSingleObject(h_process_, 0) == WAIT_OBJECT_0) return;
-    auto descendants = collect_descendant_pids(static_cast<DWORD>(pid_));
-    TerminateProcess(h_process_, 1);
-    for (DWORD child_pid : descendants) {
-        terminate_pid(child_pid, 1);
-    }
+    if (h_job_) TerminateJobObject(h_job_, 1);
 }
 
 bool ProcessManager::exit_code(int* out) const {
