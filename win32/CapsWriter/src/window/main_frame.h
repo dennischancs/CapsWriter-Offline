@@ -78,6 +78,7 @@ private:
     LRESULT HandleTrayMessage(WPARAM wparam, LPARAM lparam);
     void HandleAppMessage(UINT msg, WPARAM wparam, LPARAM lparam);
     void AppendLogLine(const std::string& line);
+    void FlushLogProgress();
     void ShowBatchCount(const BatchCount& count);
     void SyncModelCombos();          // Rebuild model + settings combos from app state.
     void HandleModelRefreshTimer();  // WM_TIMER: rescan models, sync UI when changed.
@@ -163,10 +164,14 @@ private:
     ProgressLog progress_log_;
     std::optional<size_t> send_log_row_;
     std::optional<size_t> transcribe_log_row_;
+    std::wstring pending_send_log_;
+    std::wstring pending_transcribe_log_;
+    bool log_progress_timer_ = false;
     bool batch_stopping_ = false;
 
     // Auto model-refresh timer (rescans models/ every few seconds).
     static constexpr UINT_PTR kModelRefreshTimerId = 1;
     static constexpr UINT     kModelRefreshIntervalMs = 5000;
     static constexpr UINT_PTR kConfigTimerId = 2;
+    static constexpr UINT_PTR kLogProgressTimerId = 3;
 };

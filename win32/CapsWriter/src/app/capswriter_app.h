@@ -15,7 +15,7 @@ class ProcessManager;
 struct ProcessConfig;
 
 // Lamp color state (for the colored CStatic indicator).
-enum class Lamp { Red = 1, Yellow = 2, Green = 3 };
+enum class Lamp { Red, Yellow, Green, Stopped };
 
 class CapsWriterApp {
 public:
@@ -90,10 +90,11 @@ public:
 private:
     static std::wstring ParseCommandLineRoot();
     ProcessConfig BatchHelperCommand() const;
+    void ForwardHelperLog(HWND window, std::string line);
     std::unique_ptr<TrayController> tray_;
     std::unique_ptr<ProcessManager> prepare_proc_;
     std::unique_ptr<ProcessManager> batch_proc_;
-    std::string prepared_server_;  // Written by the warmup reader before its exit callback.
+    std::string owned_server_;  // Helper writes the listener identity before posting exit.
     ToolPaths paths_;
     HWND msg_target_ = nullptr;
 

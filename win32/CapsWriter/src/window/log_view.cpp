@@ -59,22 +59,30 @@ bool CLogView::ReplaceLine(size_t id, std::wstring_view text) {
         line_ends_[i] = line_ends_[i] - old_length + line.size();
     }
     const int first = static_cast<int>(start - first_offset_);
-    ReplaceText(first, first + static_cast<int>(old_length), line);
+    ReplaceText(first, first + static_cast<int>(old_length), line, true);
     TrimLog();
     return true;
 }
 
-void CLogView::ReplaceText(int first, int last, const std::wstring& text) {
+void CLogView::ReplaceText(int first, int last, const std::wstring& text, bool replace_line) {
     int selection_start = 0;
     int selection_end = 0;
     GetSel(selection_start, selection_end);
 
-    const int visible_start = LineIndex(GetFirstVisibleLine());
+    const int first_visible_line = GetFirstVisibleLine();
+    const int visible_start = LineIndex(first_visible_line);
+    const int line_count = replace_line ? GetLineCount() : 0;
     SCROLLINFO scroll{sizeof(scroll), SIF_PAGE | SIF_POS | SIF_RANGE};
     const bool has_scroll = ::GetScrollInfo(GetHwnd(), SB_VERT, &scroll) != FALSE;
     const bool following = selection_start == selection_end && ::GetCapture() != GetHwnd() &&
         (!has_scroll || scroll.nPos + static_cast<int>(scroll.nPage) >= scroll.nMax);
 
+    // The native edit otherwise paints the temporary selection, the replacement, and
+    // the restored scroll position separately. Don't toggle redraw on a hidden page.
+    const bool visible = IsWindowVisible() != FALSE;
+    HRGN prior_update = visible && replace_line ? ::CreateRectRgn(0, 0, 0, 0) : nullptr;
+    const int update_kind = prior_update ? ::GetUpdateRgn(GetHwnd(), prior_update, FALSE) : ERROR;
+    if (visible) SetRedraw(FALSE);
     SetSel(first, last, FALSE);
     // The edit control permits programmatic replacement when read-only.
     ReplaceSel(text.c_str(), FALSE);
@@ -82,13 +90,50 @@ void CLogView::ReplaceText(int first, int last, const std::wstring& text) {
     SetSel(MovedOffset(selection_start, first, last, length),
            MovedOffset(selection_end, first, last, length), FALSE);
 
+    const bool same_wrap = replace_line && line_count == GetLineCount();
     if (following) {
-        SendMessage(WM_VSCROLL, SB_BOTTOM, 0);
+        if (!same_wrap || GetFirstVisibleLine() != first_visible_line) {
+            SendMessage(WM_VSCROLL, SB_BOTTOM, 0);
+        }
     } else {
         const int offset = MovedOffset(visible_start, first, last, length);
         const int target_line = LineFromChar(offset);
-        LineScroll(target_line - GetFirstVisibleLine());
+        const int delta = target_line - GetFirstVisibleLine();
+        if (delta) LineScroll(delta);
     }
+    if (!visible) return;
+
+    SetRedraw(TRUE);
+    if (same_wrap && update_kind != ERROR && GetFirstVisibleLine() == first_visible_line) {
+        // Re-enabling redraw invalidates the entire native EDIT. Keep any pre-existing
+        // damage and only invalidate the visual lines changed by this replacement.
+        ::ValidateRect(GetHwnd(), nullptr);
+        if (update_kind != NULLREGION) ::InvalidateRgn(GetHwnd(), prior_update, FALSE);
+        InvalidateLines(LineFromChar(first), LineFromChar(first + length - 1));
+    } else {
+        ::RedrawWindow(GetHwnd(), nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_NOERASE);
+    }
+    if (prior_update) ::DeleteObject(prior_update);
+}
+
+void CLogView::InvalidateLines(int first, int last) {
+    first = std::max(first, GetFirstVisibleLine());
+    if (last < first) return;
+
+    RECT changed{};
+    GetRect(changed);
+    const auto first_pos = PosFromChar(static_cast<UINT>(LineIndex(first)));
+    if (first_pos.y >= changed.bottom) return;
+
+    // The next visual line, when visible, is the lower bound of the changed rows.
+    // Otherwise repaint down to the bottom of the formatting rectangle.
+    const int next_index = LineIndex(last + 1);
+    if (next_index >= 0 && next_index < GetWindowTextLength()) {
+        const auto next_pos = PosFromChar(static_cast<UINT>(next_index));
+        if (next_pos.y > first_pos.y) changed.bottom = std::min(changed.bottom, next_pos.y);
+    }
+    changed.top = std::max(changed.top, static_cast<LONG>(first_pos.y));
+    ::InvalidateRect(GetHwnd(), &changed, FALSE);
 }
 
 void CLogView::TrimLog() {

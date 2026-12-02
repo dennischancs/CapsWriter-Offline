@@ -16,7 +16,8 @@ public:
 private:
     LRESULT WndProc(UINT msg, WPARAM wparam, LPARAM lparam) override;
     void ShowCopyMenu(LPARAM lparam);
-    void ReplaceText(int first, int last, const std::wstring& text);
+    void ReplaceText(int first, int last, const std::wstring& text, bool replace_line = false);
+    void InvalidateLines(int first, int last);
     void TrimLog();
 
     // End offsets include line breaks. Offset zero moves as old lines are trimmed.

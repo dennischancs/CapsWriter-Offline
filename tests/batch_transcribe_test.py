@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import io
 import os
@@ -64,6 +65,70 @@ class ModelSwitchTest(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == 'win32', 'requires Windows listener discovery')
 class WindowsModelSwitchTest(unittest.TestCase):
+    def test_batch_leaves_server_running_until_owning_window_requests_stop(self):
+        with tempfile.TemporaryDirectory(prefix='CapsWriter 批量 ') as temp:
+            root = Path(temp)
+            with socket.socket() as reserve:
+                reserve.bind(('127.0.0.1', 0))
+                endpoint = reserve.getsockname()
+            (root / 'start_server.py').write_text(
+                "import socket, time\n"
+                "with socket.socket() as listener:\n"
+                f"    listener.bind({endpoint!r})\n"
+                "    listener.listen(8)\n"
+                "    time.sleep(60)\n",
+                encoding='utf-8',
+            )
+            media = root / 'sample.wav'
+            media.touch()
+            server_processes = []
+            launch_server = batch.launch_server
+
+            def capture_server(command, log_handle):
+                process = launch_server(command, log_handle)
+                server_processes.append(process)
+                return process
+
+            def run(*options):
+                args = batch.build_parser().parse_args([
+                    '--notify-server', '--force', '--server-timeout', '5', *options, str(media),
+                ])
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    report = asyncio.run(batch.run_batch(args))
+                self.assertEqual(report.ok, [str(media)])
+                return output.getvalue()
+
+            try:
+                with (
+                    patch.object(batch, 'ROOT', root),
+                    patch.object(batch, 'server_endpoint', return_value=endpoint),
+                    patch.object(batch, 'launch_server', side_effect=capture_server),
+                    patch.object(batch, 'output_flags_error', return_value=None),
+                    patch.object(batch.shutil, 'which', return_value='ffmpeg'),
+                    patch.object(batch, 'TranscribeSession', return_value=Mock(close=AsyncMock())),
+                    patch.object(batch, 'transcribe_media', new_callable=AsyncMock, return_value='whole'),
+                ):
+                    output = run()
+                    identity = re.search(r'^prepared-server (\d+:\d+)$', output, re.MULTILINE)
+                    self.assertIsNotNone(identity, output)
+                    self.assertTrue(batch.server_is_up(*endpoint))
+
+                    self.assertNotIn('服务端已停止', run('--stop-server'))
+                    self.assertTrue(batch.server_is_up(*endpoint))
+                    self.assertEqual(len(server_processes), 1)
+
+                    self.assertIn('服务端已停止', run('--stop-server', '--prepared-server', identity[1]))
+                    self.assertFalse(batch.server_is_up(*endpoint))
+
+                    self.assertIn('服务端已停止', run('--stop-server'))
+                    self.assertFalse(batch.server_is_up(*endpoint))
+                    self.assertEqual(len(server_processes), 2)
+            finally:
+                for process in server_processes:
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait(timeout=5)
+
     def test_warmup_skips_while_other_batch_holds_same_installation(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

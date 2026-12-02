@@ -210,19 +210,22 @@ ProcessConfig CapsWriterApp::BatchHelperCommand() const {
     return cfg;
 }
 
+void CapsWriterApp::ForwardHelperLog(HWND window, std::string line) {
+    constexpr std::string_view owner_prefix = "prepared-server ";
+    if (line.starts_with(owner_prefix)) {
+        owned_server_ = line.substr(owner_prefix.size());
+        return;
+    }
+    PostLog(window, std::move(line));
+}
+
 void CapsWriterApp::WarmUpDefaultModel() {
     auto command = BatchHelperCommand();
     command.args.insert(command.args.end(), {L"--prepare", L"--model", default_model_id});
     const HWND window = msg_target_;
     prepare_proc_ = std::make_unique<ProcessManager>();
-    prepared_server_.clear();
     if (!prepare_proc_->Start(command, [this, window](std::string line) {
-            constexpr std::string_view prefix = "prepared-server ";
-            if (line.starts_with(prefix)) {
-                prepared_server_ = line.substr(prefix.size());
-                return;
-            }
-            PostLog(window, std::move(line));
+            ForwardHelperLog(window, std::move(line));
         }, [window](int code) {
             PostMessageW(window, WM_APP_PREPARE_EXIT, 0, static_cast<LPARAM>(code));
         })) {
@@ -250,20 +253,22 @@ void CapsWriterApp::StartBatch(const std::wstring& target,
     if (force) cfg.args.push_back(L"--force");
     if (hidden) cfg.args.push_back(L"--hidden");
     if (!start_server) cfg.args.push_back(L"--no-start-server");
+    cfg.args.push_back(L"--notify-server");
     if (stop_server) {
         cfg.args.push_back(L"--stop-server");
-        // Acquire the process state after the pipe reader has recorded the token.
-        if (prepare_proc_ && !prepare_proc_->running() && !prepared_server_.empty()) {
+        // A completed helper's pipe reader has already written the identity.
+        // The next helper checks it against the current listener before stopping it.
+        if (!owned_server_.empty()) {
             cfg.args.push_back(L"--prepared-server");
-            cfg.args.emplace_back(prepared_server_.begin(), prepared_server_.end());
+            cfg.args.emplace_back(owned_server_.begin(), owned_server_.end());
         }
     }
     cfg.args.push_back(L"--");
     cfg.args.push_back(target);
 
     const HWND target_window = msg_target_;
-    auto show_log = [target_window](std::string line) {
-        PostLog(target_window, std::move(line));
+    auto show_log = [this, target_window](std::string line) {
+        ForwardHelperLog(target_window, std::move(line));
     };
     if (!batch_proc_->Start(cfg, show_log, [target_window](int code) {
             PostMessageW(target_window, WM_APP_EXIT, 0, static_cast<LPARAM>(code));

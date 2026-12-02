@@ -850,13 +850,8 @@ def prepare_windows_server(model, timeout=SERVER_WAIT_SECONDS):
             if process is not None and process.poll() is None:
                 process.terminate()
             return f'skipped 无法确认 {host}:{port} 是当前安装的服务端'
-        if process is not None:
-            for row in listeners:
-                started = row.get('Started')
-                if (isinstance(started, int) and process.poll() is None
-                        and process.pid in (row['Pid'], row.get('Parent'))):
-                    print(f'prepared-server {row["Pid"]}:{started}')
-                    return f'ready {host}:{port}'
+        if report_windows_server_owner(process, listeners):
+            return f'ready {host}:{port}'
         config_path = ROOT / 'config_server.py'
         config = config_path.read_text(encoding='utf-8')
         engine, variant = split_model_choice(model)
@@ -875,6 +870,20 @@ def prepare_windows_server(model, timeout=SERVER_WAIT_SECONDS):
         lock.release()
 
 
+def report_windows_server_owner(process, listeners):
+    """Tell the GUI which listener was started by this helper."""
+    if process is None or process.poll() is not None:
+        return None
+    for row in listeners:
+        started = row.get('Started')
+        if (isinstance(started, int) and process.pid in (row['Pid'], row.get('Parent'))
+                and windows_install_server(row, ROOT)):
+            identity = f'{row["Pid"]}:{started}'
+            print(f'prepared-server {identity}')
+            return identity
+    return None
+
+
 def stop_prepared_windows_server(identity):
     """Stop the listener this GUI started after checking its original process identity."""
     if os.name != 'nt' or not identity:
@@ -888,6 +897,8 @@ def stop_prepared_windows_server(identity):
         if pid > 1 and isinstance(started, int) and identity == f'{pid}:{started}' and windows_install_server(row, ROOT):
             if _terminate_windows_process(pid, started):
                 print(f'服务端已停止 (pid {pid})')
+            else:
+                print(f'WARN 未能停止此窗口启动的服务端 (pid {pid})。')
             return
 
 
@@ -1177,6 +1188,8 @@ async def run_batch(args: argparse.Namespace, stop: StopFlag | None = None) -> R
             print(f'  将转录: {media}')
         return report
     if not pending:
+        if report.skipped and args.stop_server:
+            stop_prepared_windows_server(getattr(args, 'prepared_server', None))
         return report
 
     flag_error = output_flags_error()
@@ -1198,8 +1211,15 @@ async def run_batch(args: argparse.Namespace, stop: StopFlag | None = None) -> R
             config_stale=config_is_newer_than_server(ROOT / 'config_server.py', started),
         )
     server = ensure_server(start=not args.no_start_server, timeout=args.server_timeout)
+    notify_server = os.name == 'nt' and getattr(args, 'notify_server', False)
+    owned_server = getattr(args, 'prepared_server', None)
     session = TranscribeSession()
     try:
+        if server is not None and notify_server:
+            host, port = server_endpoint()
+            owned_server = None
+            if is_loopback(host):
+                owned_server = report_windows_server_owner(server, windows_listener_processes(port))
         for index, media in enumerate(pending, start=1):
             if stop is not None:
                 stop.checkpoint()
@@ -1230,7 +1250,12 @@ async def run_batch(args: argparse.Namespace, stop: StopFlag | None = None) -> R
             report.ok.append(str(media))
     finally:
         await session.close()
-        if server is not None and args.stop_server:
+        if args.stop_server and notify_server:
+            if server is not None and owned_server is None:
+                print('WARN 无法确认此窗口启动的服务端身份，服务端保持运行。')
+            else:
+                stop_prepared_windows_server(owned_server)
+        elif server is not None and args.stop_server:
             server.terminate()
             try:
                 server.wait(timeout=10)
@@ -1275,6 +1300,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--no-start-server', action='store_true', help='服务端没开时不要自动启动')
     parser.add_argument('--stop-server', action='store_true', help='结束后关掉本次启动的服务端')
     parser.add_argument('--prepared-server', help=argparse.SUPPRESS)
+    parser.add_argument('--notify-server', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--server-timeout', type=float, default=180, help='等待服务端监听的秒数')
     parser.add_argument('--timeout-factor', type=float, default=4.0, help='单文件超时 = 时长 × 系数 + 60 秒')
     parser.add_argument('--min-timeout', type=float, default=180, help='单文件最少等待秒数')

@@ -374,6 +374,7 @@ void CMainFrame::CreateBatchPage() {
     start_server_cb_.SetCheck(BST_CHECKED);
     MakeChild(stop_server_cb_, L"BUTTON", L"完成后停止服务",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 0,0,0,0,*this,0);
+    stop_server_cb_.SetCheck(BST_UNCHECKED);
 
     // Model and log filters follow the options in the visual and keyboard order.
     MakeChild(model_label_, L"STATIC", L"模型",
@@ -612,7 +613,8 @@ void CMainFrame::ApplyTabVisibility() {
 void CMainFrame::SetLamp(Lamp color) {
     lamp_ = color;
     const auto* text = color == Lamp::Green ? L"Ready"
-        : color == Lamp::Yellow ? L"正在准备" : L"还没准备好";
+        : color == Lamp::Yellow ? L"正在准备"
+        : color == Lamp::Stopped ? L"服务端已停止" : L"还没准备好";
     ready_text_.SetWindowText(text);
     ::InvalidateRect(lamp_static_.GetHwnd(), nullptr, TRUE);
 }
@@ -665,6 +667,7 @@ void CMainFrame::OnClose() {
 
 void CMainFrame::OnDestroy() {
     KillTimer(kConfigTimerId);
+    KillTimer(kLogProgressTimerId);
     if (auto* app = CapsWriterApp::GetInstance()) app->Shutdown();
     MSG pending{};
     while (PeekMessageW(&pending, GetHwnd(), CapsWriterApp::WM_APP_LOG,
@@ -1054,6 +1057,7 @@ LRESULT CMainFrame::WndProc(UINT msg, WPARAM wparam, LPARAM lparam) {
                 case Lamp::Red:    lamp_color = RGB(220, 76, 76); break;
                 case Lamp::Yellow: lamp_color = RGB(235, 180, 32); break;
                 case Lamp::Green:  lamp_color = RGB(46, 170, 100); break;
+                case Lamp::Stopped: lamp_color = RGB(128, 136, 148); break;
                 }
                 SetTextColor(hdc, lamp_color);
             } else {
@@ -1067,6 +1071,10 @@ LRESULT CMainFrame::WndProc(UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         if (msg == WM_TIMER && wparam == kConfigTimerId) {
             PollConfigOperation();
+            return 0;
+        }
+        if (msg == WM_TIMER && wparam == kLogProgressTimerId) {
+            FlushLogProgress();
             return 0;
         }
         if (auto* pApp = CapsWriterApp::GetInstance()) {
@@ -1152,6 +1160,7 @@ void CMainFrame::HandleAppMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
         break;
     }
     case CapsWriterApp::WM_APP_EXIT: {
+        FlushLogProgress();
         UpdateButtonStates(false);
         batch_status_.SetWindowText(batch_exit_label(static_cast<int>(lparam), batch_stopping_));
         if (lamp_ == Lamp::Yellow) SetLamp(Lamp::Red);
@@ -1183,8 +1192,9 @@ void CMainFrame::AppendLogLine(const std::string& line) {
             if (!batch_stopping_) batch_status_.SetWindowText(L"正在换成所选模型");
         } else if (plain.starts_with("正在启动服务端，")) {
             SetLamp(Lamp::Yellow);
-        } else if (plain.starts_with("服务端已停止 ") ||
-                   (plain.starts_with("服务端 ") && plain.find("没开。") != std::string::npos)) {
+        } else if (plain.starts_with("服务端已停止 ")) {
+            SetLamp(Lamp::Stopped);
+        } else if (plain.starts_with("服务端 ") && plain.find("没开。") != std::string::npos) {
             SetLamp(Lamp::Red);
         }
     }
@@ -1212,13 +1222,35 @@ void CMainFrame::AppendLogLine(const std::string& line) {
             MultiByteToWideChar(CP_ACP, 0, stamped.data(), static_cast<int>(stamped.size()), w.data(), n);
         }
     }
-    if (!edit.kind) {
-        log_view_.AppendLine(w);
+    if (edit.kind && edit.action == ProgressAction::Replace) {
+        const bool sending = *edit.kind == ProgressKind::Send;
+        auto& pending = sending ? pending_send_log_ : pending_transcribe_log_;
+        pending = std::move(w);
+        // Keep only the newest value of each progress line when updates arrive in a burst.
+        if (!log_progress_timer_) {
+            log_progress_timer_ = SetTimer(kLogProgressTimerId, 250, nullptr) != 0;
+            if (!log_progress_timer_) FlushLogProgress();
+        }
         return;
     }
-    auto& row = *edit.kind == ProgressKind::Send ? send_log_row_ : transcribe_log_row_;
-    if (edit.action == ProgressAction::Replace && row && log_view_.ReplaceLine(*row, w)) return;
-    row = log_view_.AppendLine(w);
+    FlushLogProgress();
+    const auto row = log_view_.AppendLine(w);
+    if (edit.kind == ProgressKind::Send) send_log_row_ = row;
+    if (edit.kind == ProgressKind::Transcribe) transcribe_log_row_ = row;
+}
+
+void CMainFrame::FlushLogProgress() {
+    if (log_progress_timer_) {
+        KillTimer(kLogProgressTimerId);
+        log_progress_timer_ = false;
+    }
+    const auto update = [this](std::optional<size_t>& row, std::wstring& pending) {
+        if (pending.empty()) return;
+        if (!row || !log_view_.ReplaceLine(*row, pending)) row = log_view_.AppendLine(pending);
+        pending.clear();
+    };
+    update(send_log_row_, pending_send_log_);
+    update(transcribe_log_row_, pending_transcribe_log_);
 }
 
 void CMainFrame::ShowBatchCount(const BatchCount& count) {
