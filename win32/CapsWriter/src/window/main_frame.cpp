@@ -1,4 +1,4 @@
-﻿// main_frame.cpp — native Win32++ main window with standard common controls.
+// main_frame.cpp — native Win32++ main window with standard common controls.
 // Uses CWnd (not CFrame) to avoid CFrame's hard dependency on .rc resources
 // that cause 0xC000041D on startup when resources are missing.
 
@@ -11,18 +11,14 @@
 #include <fstream>
 #include <string>
 
-// ---------------------------------------------------------------------------
-// Constants.
-// ---------------------------------------------------------------------------
-
-// Tray menu command IDs — no conflict with resource.h (which uses 120-122).
+// Tray menu command IDs — no conflict with resource.h (120-122).
 static constexpr int TRY_OPEN_LOG     = 2000;
 static constexpr int TRY_SHOW_WINDOW  = 2001;
 static constexpr int TRY_OPEN_HOTWORDS = 2002;
 static constexpr int TRY_EXIT          = 2003;
 
 // ---------------------------------------------------------------------------
-// Helpers — Create child controls with Win32++ CreateEx.
+// Helpers.
 // ---------------------------------------------------------------------------
 
 static HWND MakeChild(Win32xx::CWnd& wnd, LPCTSTR cls, LPCTSTR text,
@@ -32,33 +28,23 @@ static HWND MakeChild(Win32xx::CWnd& wnd, LPCTSTR cls, LPCTSTR text,
 }
 
 // ---------------------------------------------------------------------------
-// CMainFrame construction.
+// Construction + window class registration.
 // ---------------------------------------------------------------------------
 
-CMainFrame::CMainFrame() {
-    // CWnd constructor — no CFrame setup needed.
-}
-
-// ---------------------------------------------------------------------------
-// PreRegisterClass — register window class with CapsWriter icon.
-// ---------------------------------------------------------------------------
+CMainFrame::CMainFrame() {}
 
 void CMainFrame::PreRegisterClass(WNDCLASS& wc) {
     wc.lpszClassName = L"CapsWriterMainWnd";
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
     wc.hInstance     = GetModuleHandleW(nullptr);
-    wc.hIcon         = LoadIconW(nullptr, IDI_APPLICATION);  // default; OnCreate sets real icon
+    wc.hIcon         = LoadIconW(nullptr, IDI_APPLICATION);  // OnCreate replaces with real icon
 }
-
-// ---------------------------------------------------------------------------
-// PreCreate — set CREATESTRUCT (window style + size).
-// ---------------------------------------------------------------------------
 
 void CMainFrame::PreCreate(CREATESTRUCT& cs) {
     cs.style = WS_OVERLAPPEDWINDOW;
-    cs.cx = 900;
-    cs.cy = 660;
+    cs.cx = 960;
+    cs.cy = 680;
     cs.x  = CW_USEDEFAULT;
     cs.y  = CW_USEDEFAULT;
 }
@@ -68,36 +54,26 @@ void CMainFrame::PreCreate(CREATESTRUCT& cs) {
 // ---------------------------------------------------------------------------
 
 int CMainFrame::OnCreate(CREATESTRUCT& cs) {
-    // Call CWnd::OnCreate — no CFrame::OnCreate!
     int rc = CWnd::OnCreate(cs);
     if (rc == -1) return -1;
 
     SetWindowText(L"CapsWriter");
 
-    // Load icon — simple approach
+    // Load icon — try bundled icon.ico, fallback to resource, fallback to system.
     wchar_t exe_path[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
     std::wstring icon_path = exe_path;
     size_t slash = icon_path.find_last_of(L"\\/");
     if (slash != std::wstring::npos) icon_path.resize(slash);
     icon_path += L"\\assets\\icon.ico";
-    
-    // MessageBox to show state
-    wchar_t msg[512];
-    DWORD fa = GetFileAttributesW(icon_path.c_str());
-    swprintf_s(msg, L"icon_path=%s\nexists=%d", icon_path.c_str(), fa != INVALID_FILE_ATTRIBUTES);
-    MessageBoxW(nullptr, msg, L"DEBUG", MB_OK);
-    
+
     HICON hIcon = nullptr;
+    DWORD fa = GetFileAttributesW(icon_path.c_str());
     if (fa != INVALID_FILE_ATTRIBUTES) {
         hIcon = static_cast<HICON>(LoadImageW(nullptr, icon_path.c_str(),
             IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_LOADFROMFILE));
     }
     if (!hIcon) hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    
-    swprintf_s(msg, L"LoadImageW result=0x%X", (UINT_PTR)hIcon);
-    MessageBoxW(nullptr, msg, L"DEBUG", MB_OK);
-    
     if (hIcon) {
         SetClassLongPtr(GCLP_HICONSM, reinterpret_cast<LONG_PTR>(hIcon));
         SetClassLongPtr(GCLP_HICON,   reinterpret_cast<LONG_PTR>(hIcon));
@@ -120,31 +96,10 @@ int CMainFrame::OnCreate(CREATESTRUCT& cs) {
 }
 
 // ---------------------------------------------------------------------------
-// OnClose — close window, let OnDestroy post QuitMessage.
-// ---------------------------------------------------------------------------
-
-void CMainFrame::OnClose() {
-    if (auto* pApp = CapsWriterApp::GetInstance()) pApp->DetachTray();
-    CWnd::OnClose();
-}
-
-// ---------------------------------------------------------------------------
-// OnDestroy — post WM_QUIT so message loop exits.
-// ---------------------------------------------------------------------------
-
-void CMainFrame::OnDestroy() {
-    // Clean up lamp brushes.
-    if (lamp_brush_) { DeleteObject(lamp_brush_); lamp_brush_ = nullptr; }
-    CWnd::OnDestroy();
-    PostQuitMessage(0);
-}
-
-// ---------------------------------------------------------------------------
-// CreateBatchPage — create all child controls.
+// CreateBatchPage.
 // ---------------------------------------------------------------------------
 
 void CMainFrame::CreateBatchPage() {
-    // Tab — uses CreateEx with WC_TABCONTROLW class.
     tab_.CreateEx(0, WC_TABCONTROLW, L"",
         WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
         0, 0, 0, 0, *this, 0);
@@ -172,88 +127,99 @@ void CMainFrame::CreateBatchPage() {
     MakeChild(log_level_cb_, L"COMBOBOX", L"",
         WS_CHILD | WS_VISIBLE | WS_BORDER | CBS_DROPDOWNLIST,
         0, 0, 0, 0, *this, 0);
-
     log_level_cb_.AddString(L"所有日志");
     log_level_cb_.AddString(L"INFO");
     log_level_cb_.AddString(L"WARNING");
     log_level_cb_.AddString(L"ERROR");
     log_level_cb_.SetCurSel(0);
 
-    // Checkboxes (BS_AUTOCHECKBOX).
+    // Checkboxes.
     MakeChild(recursive_cb_, L"BUTTON", L"递归搜索",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-        0, 0, 0, 0, *this, 0);
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 0,0,0,0,*this,0);
     recursive_cb_.SetCheck(BST_CHECKED);
-
     MakeChild(force_cb_, L"BUTTON", L"强制重新转录",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-        0, 0, 0, 0, *this, 0);
-
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 0,0,0,0,*this,0);
     MakeChild(split_cb_, L"BUTTON", L"长音频分段",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-        0, 0, 0, 0, *this, 0);
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 0,0,0,0,*this,0);
     split_cb_.SetCheck(BST_CHECKED);
-
     MakeChild(hidden_cb_, L"BUTTON", L"后台运行",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-        0, 0, 0, 0, *this, 0);
-
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 0,0,0,0,*this,0);
     MakeChild(start_server_cb_, L"BUTTON", L"自动启动服务端",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-        0, 0, 0, 0, *this, 0);
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 0,0,0,0,*this,0);
     start_server_cb_.SetCheck(BST_CHECKED);
-
     MakeChild(stop_server_cb_, L"BUTTON", L"完成后停止服务",
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-        0, 0, 0, 0, *this, 0);
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 0,0,0,0,*this,0);
 
     // Start / stop buttons.
     MakeChild(start_btn_, L"BUTTON", L"开始转录",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-        0, 0, 0, 0, *this, IDC_START);
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP, 0,0,0,0,*this,IDC_START);
     MakeChild(stop_btn_, L"BUTTON", L"停止转录",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-        0, 0, 0, 0, *this, IDC_STOP);
+        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP, 0,0,0,0,*this,IDC_STOP);
     stop_btn_.EnableWindow(FALSE);
 
     // Header + lamp.
     MakeChild(header_text_, L"STATIC", L"待转录 0 个",
-        WS_CHILD | WS_VISIBLE | SS_LEFT,
-        0, 0, 0, 0, *this, 0);
+        WS_CHILD | WS_VISIBLE | SS_LEFT, 0,0,0,0,*this,0);
     MakeChild(lamp_static_, L"STATIC", L"●",
-        WS_CHILD | WS_VISIBLE | SS_LEFT,
-        0, 0, 0, 0, *this, 0);
+        WS_CHILD | WS_VISIBLE | SS_LEFT, 0,0,0,0,*this,0);
 
-    // Progress bar (PROGRESS_CLASSW).
+    // Progress bar.
     MakeChild(progress_bar_, PROGRESS_CLASSW, L"",
-        WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-        0, 0, 0, 0, *this, 0);
+        WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 0,0,0,0,*this,0);
     progress_bar_.SetRange(0, 1000);
     progress_bar_.SetPos(0);
 
-    // Log list view.
+    // Log list view — single column width is flexible (auto-sized in DoLayout).
     log_view_.CreateEx(0, WC_LISTVIEWW, L"",
-        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP |
-        LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
         0, 0, 0, 0, *this, 0);
-    log_view_.InsertColumn(0, L"日志", LVCFMT_LEFT, 800);
-}
-
-void CMainFrame::CreateSettingsPage() {
-    MakeChild(settings_placeholder_, L"STATIC",
-        L"设置页面 — 待完善\n\n(config_server.py addr / port / threshold)",
-        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_WORDELLIPSIS,
-        0, 0, 0, 0, *this, 0);
+    log_view_.InsertColumn(0, L"日志", LVCFMT_LEFT, -2);  // -2 = fill available width
 }
 
 // ---------------------------------------------------------------------------
-// DoLayout.
+// CreateSettingsPage — simple form (address, port, threshold, model select).
+// ---------------------------------------------------------------------------
+
+void CMainFrame::CreateSettingsPage() {
+    MakeChild(settings_label_addr_, L"STATIC", L"服务端地址：",
+        WS_CHILD | SS_LEFT, 0, 0, 0, 0, *this, 0);
+    MakeChild(settings_edit_addr_, L"EDIT", L"",
+        WS_CHILD | WS_BORDER | ES_AUTOHSCROLL, 0,0,0,0,*this,0);
+    settings_edit_addr_.SetWindowText(L"127.0.0.1");
+
+    MakeChild(settings_label_port_, L"STATIC", L"端口：",
+        WS_CHILD | SS_LEFT, 0,0,0,0,*this,0);
+    MakeChild(settings_edit_port_, L"EDIT", L"",
+        WS_CHILD | WS_BORDER | ES_AUTOHSCROLL | ES_NUMBER, 0,0,0,0,*this,0);
+    settings_edit_port_.SetWindowText(L"6016");
+
+    MakeChild(settings_label_threshold_, L"STATIC", L"音量阈值：",
+        WS_CHILD | SS_LEFT, 0,0,0,0,*this,0);
+    MakeChild(settings_edit_threshold_, L"EDIT", L"",
+        WS_CHILD | WS_BORDER | ES_AUTOHSCROLL, 0,0,0,0,*this,0);
+    settings_edit_threshold_.SetWindowText(L"0.3");
+
+    MakeChild(settings_label_model_, L"STATIC", L"默认模型：",
+        WS_CHILD | SS_LEFT, 0,0,0,0,*this,0);
+    MakeChild(settings_cb_model_, L"COMBOBOX", L"",
+        WS_CHILD | WS_BORDER | CBS_DROPDOWNLIST, 0,0,0,0,*this,0);
+
+    MakeChild(settings_save_btn_, L"BUTTON", L"写入配置",
+        WS_CHILD | BS_PUSHBUTTON, 0,0,0,0,*this,IDC_SETTINGS_SAVE);
+
+    // Initially hidden — DoLayout controls visibility via Tab selection.
+}
+
+// ---------------------------------------------------------------------------
+// DoLayout — absolute pixel coordinates (flexible width, no hard-coded overflow).
 // ---------------------------------------------------------------------------
 
 void CMainFrame::DoLayout() {
-    CRect client = GetClientRect();  // Win32++ returns CRect by value
+    CRect client = GetClientRect();
     int W = client.Width();
     int H = client.Height();
+
+    // Tab strip at top.
     int tab_h = 32;
     tab_.MoveWindow(0, 0, W, tab_h);
 
@@ -261,44 +227,93 @@ void CMainFrame::DoLayout() {
     int y = page_top + kMargin;
     int row_h = 28;
 
-    // Row 0.
-    path_edit_.MoveWindow(kMargin, y, 480, row_h);
-    browse_btn_.MoveWindow(kMargin + 490, y, 70, row_h);
-    model_refresh_btn_.MoveWindow(kMargin + 570, y, 60, row_h);
-    model_cb_.MoveWindow(kMargin + 640, y, 210, row_h + 4);
-    log_level_cb_.MoveWindow(kMargin + 860, y, 200, row_h + 4);
+    // ---- Batch page ----
+    // Row 0 — shrink control widths to fit within W (was hard-coded to 860+200).
+    int avail_row0 = W - 2 * kMargin;  // ~940
+    int edit_w = std::min(420, avail_row0 - 250);
+    path_edit_.MoveWindow(kMargin, y, edit_w, row_h);
+    browse_btn_.MoveWindow(kMargin + edit_w + 10, y, 70, row_h);
+    model_refresh_btn_.MoveWindow(kMargin + edit_w + 90, y, 60, row_h);
+    int remaining = W - (kMargin + edit_w + 90 + 60 + 10) - kMargin;  // ~290
+    int cb_w = std::max(120, (remaining - 120) / 2);
+    model_cb_.MoveWindow(kMargin + edit_w + 160, y, cb_w, row_h + 4);
+    log_level_cb_.MoveWindow(kMargin + edit_w + 160 + cb_w + 10, y, cb_w, row_h + 4);
     y += row_h + 12;
 
     // Row 1 — checkboxes.
-    recursive_cb_.MoveWindow(kMargin, y, 140, 20);
-    force_cb_.MoveWindow(kMargin + 150, y, 150, 20);
-    split_cb_.MoveWindow(kMargin + 310, y, 120, 20);
-    hidden_cb_.MoveWindow(kMargin + 440, y, 110, 20);
-    start_server_cb_.MoveWindow(kMargin + 560, y, 160, 20);
-    stop_server_cb_.MoveWindow(kMargin + 730, y, 150, 20);
-    y += 28;
+    int per_cb = (W - 2 * kMargin) / 6;
+    recursive_cb_.MoveWindow(kMargin + 0*per_cb, y, per_cb, 20);
+    force_cb_.MoveWindow(kMargin + 1*per_cb, y, per_cb, 20);
+    split_cb_.MoveWindow(kMargin + 2*per_cb, y, per_cb, 20);
+    hidden_cb_.MoveWindow(kMargin + 3*per_cb, y, per_cb, 20);
+    start_server_cb_.MoveWindow(kMargin + 4*per_cb, y, per_cb, 20);
+    stop_server_cb_.MoveWindow(kMargin + 5*per_cb, y, per_cb, 20);
+    y += 30;
 
     // Row 2 — buttons + lamp + header + progress.
+    int progress_x = kMargin + 240 + 30 + 300 + 20;  // after buttons(110+110) + lamp(30) + header(300)
     start_btn_.MoveWindow(kMargin, y, 110, 32);
     stop_btn_.MoveWindow(kMargin + 120, y, 110, 32);
     lamp_static_.MoveWindow(kMargin + 240, y, 30, 32);
     header_text_.MoveWindow(kMargin + 275, y, 300, 32);
-    progress_bar_.MoveWindow(kMargin + 590, y, W - kMargin - 590 - kMargin, 20);
+    progress_bar_.MoveWindow(progress_x, y, W - kMargin - progress_x, 20);
     y += 40;
 
-    // Log view — fills rest.
-    log_view_.MoveWindow(kMargin, y, W - 2 * kMargin, H - y - kMargin);
+    // Log view — fills remaining space.
+    int log_top = y;
+    int log_h = H - log_top - kMargin;
+    if (log_h < 50) log_h = 50;
+    log_view_.MoveWindow(kMargin, log_top, W - 2 * kMargin, log_h);
 
-    // Settings placeholder.
-    settings_placeholder_.MoveWindow(kMargin, page_top + 20, W - 2 * kMargin, H - page_top - 40);
+    // Resize log column to match view width.
+    log_view_.SetColumnWidth(0, W - 2 * kMargin - 24);  // -24 for scrollbar
 
-    // Tab page visibility.
-    bool show_batch = (tab_.GetCurSel() == 0);
-    UINT show = show_batch ? SW_SHOW : SW_HIDE;
-    UINT hide = show_batch ? SW_HIDE : SW_SHOW;
-    log_view_.ShowWindow(show);
+    // ---- Settings page ----
+    int settings_x = kMargin;
+    int settings_label_w = 110;
+    int settings_field_w = 260;
+    int gap_y = 42;
+    int sy = page_top + kMargin + 10;
+
+    settings_label_addr_.MoveWindow(settings_x, sy, settings_label_w, 24);
+    settings_edit_addr_.MoveWindow(settings_x + settings_label_w + 8, sy, settings_field_w, 24);
+    sy += gap_y;
+    settings_label_port_.MoveWindow(settings_x, sy, settings_label_w, 24);
+    settings_edit_port_.MoveWindow(settings_x + settings_label_w + 8, sy, settings_field_w, 24);
+    sy += gap_y;
+    settings_label_threshold_.MoveWindow(settings_x, sy, settings_label_w, 24);
+    settings_edit_threshold_.MoveWindow(settings_x + settings_label_w + 8, sy, settings_field_w, 24);
+    sy += gap_y;
+    settings_label_model_.MoveWindow(settings_x, sy, settings_label_w, 24);
+    settings_cb_model_.MoveWindow(settings_x + settings_label_w + 8, sy, settings_field_w, 28);
+    sy += gap_y + 4;
+    settings_save_btn_.MoveWindow(settings_x + settings_label_w + 8, sy, 120, 32);
+
+    // Make settings form model_cb contain the same items as batch model_cb.
+    settings_cb_model_.ResetContent();
+    auto* pApp = CapsWriterApp::GetInstance();
+    if (pApp) {
+        for (auto& m : pApp->current_models) settings_cb_model_.AddString(m.second.c_str());
+        if (!pApp->current_models.empty()) settings_cb_model_.SetCurSel(0);
+    }
+
+    // ---- Apply tab visibility ----
+    ApplyTabVisibility();
+}
+
+// ---------------------------------------------------------------------------
+// ApplyTabVisibility — show/hide batch vs settings page.
+// ---------------------------------------------------------------------------
+
+void CMainFrame::ApplyTabVisibility() {
+    bool batch = (tab_.GetCurSel() == 0);
+    UINT show = batch ? SW_SHOW : SW_HIDE;
+    UINT hide = batch ? SW_HIDE : SW_SHOW;
+
+    // Batch page.
     path_edit_.ShowWindow(show);
     browse_btn_.ShowWindow(show);
+    model_refresh_btn_.ShowWindow(show);
     model_cb_.ShowWindow(show);
     log_level_cb_.ShowWindow(show);
     recursive_cb_.ShowWindow(show);
@@ -312,18 +327,27 @@ void CMainFrame::DoLayout() {
     lamp_static_.ShowWindow(show);
     header_text_.ShowWindow(show);
     progress_bar_.ShowWindow(show);
-    model_refresh_btn_.ShowWindow(show);
-    settings_placeholder_.ShowWindow(hide);
+    log_view_.ShowWindow(show);
+
+    // Settings page (inverse).
+    settings_label_addr_.ShowWindow(hide);
+    settings_edit_addr_.ShowWindow(hide);
+    settings_label_port_.ShowWindow(hide);
+    settings_edit_port_.ShowWindow(hide);
+    settings_label_threshold_.ShowWindow(hide);
+    settings_edit_threshold_.ShowWindow(hide);
+    settings_label_model_.ShowWindow(hide);
+    settings_cb_model_.ShowWindow(hide);
+    settings_save_btn_.ShowWindow(hide);
 }
 
 // ---------------------------------------------------------------------------
-// Lamp color — WM_CTLCOLORSTATIC handler returns brush matching lamp color.
+// Lamp.
 // ---------------------------------------------------------------------------
 
 void CMainFrame::SetLamp(Lamp color) {
     if (lamp_ != color) {
         lamp_ = color;
-        // Free old brush so we create a new one for current color.
         if (lamp_brush_) { DeleteObject(lamp_brush_); lamp_brush_ = nullptr; }
     }
     ::InvalidateRect(lamp_static_.GetHwnd(), nullptr, TRUE);
@@ -340,6 +364,21 @@ LRESULT CMainFrame::OnSize(UINT msg, WPARAM wparam, LPARAM lparam) {
 }
 
 // ---------------------------------------------------------------------------
+// OnClose / OnDestroy.
+// ---------------------------------------------------------------------------
+
+void CMainFrame::OnClose() {
+    if (auto* pApp = CapsWriterApp::GetInstance()) pApp->DetachTray();
+    CWnd::OnClose();
+}
+
+void CMainFrame::OnDestroy() {
+    if (lamp_brush_) { DeleteObject(lamp_brush_); lamp_brush_ = nullptr; }
+    CWnd::OnDestroy();
+    PostQuitMessage(0);
+}
+
+// ---------------------------------------------------------------------------
 // OnCommand.
 // ---------------------------------------------------------------------------
 
@@ -347,28 +386,28 @@ BOOL CMainFrame::OnCommand(WPARAM wparam, LPARAM lparam) {
     UINT cmd = LOWORD(wparam);
     switch (cmd) {
     case IDC_BROWSE: {
-        Win32xx::CFileDialog dlg(TRUE, L"", L"", OFN_FILEMUSTEXIST | OFN_HIDEREADONLY,
-            L"All Files (*.*)|*.*||");
-        if (dlg.DoModal(GetHwnd()) == IDOK)
-            path_edit_.SetWindowText(dlg.GetPathName());
+        Win32xx::CFileDialog dlg(TRUE, L"", L"", OFN_FILEMUSTEXIST | OFN_HIDEREADONLY, L"All Files (*.*)|*.*||");
+        if (dlg.DoModal(GetHwnd()) == IDOK) path_edit_.SetWindowText(dlg.GetPathName());
         return TRUE;
     }
     case IDC_REFRESH_MODEL:
         if (auto* pApp = CapsWriterApp::GetInstance()) pApp->RefreshModels();
         RefreshModelComboBox();
+        // Also refresh settings model combo.
+        settings_cb_model_.ResetContent();
+        if (auto* pApp2 = CapsWriterApp::GetInstance())
+            for (auto& m : pApp2->current_models) settings_cb_model_.AddString(m.second.c_str());
         return TRUE;
+
     case IDC_START: {
         auto* pApp = CapsWriterApp::GetInstance();
         if (!pApp) return TRUE;
-
         CStringW target_str = path_edit_.GetWindowText();
         std::wstring target = target_str.GetString();
-
         int sel = model_cb_.GetCurSel();
         std::string model_id;
-        if (sel >= 0 && static_cast<size_t>(sel) < pApp->current_models.size()) {
+        if (sel >= 0 && static_cast<size_t>(sel) < pApp->current_models.size())
             model_id = WtoA(pApp->current_models[sel].first.c_str()).c_str();
-        }
 
         bool recursive    = (recursive_cb_.GetCheck() == BST_CHECKED);
         bool split_long   = (split_cb_.GetCheck() == BST_CHECKED);
@@ -386,20 +425,32 @@ BOOL CMainFrame::OnCommand(WPARAM wparam, LPARAM lparam) {
         if (auto* pApp = CapsWriterApp::GetInstance()) pApp->StopBatch();
         UpdateButtonStates(false);
         return TRUE;
-    case TRY_SHOW_WINDOW:
-        ShowWindow(SW_SHOW); SetForegroundWindow();
+
+    case IDC_SETTINGS_SAVE:
+        // Settings save — read values from form, write via ConfigBridge (future).
+        ::MessageBoxW(nullptr, L"写入配置 (ConfigBridge 待实现)", L"设置", MB_OK);
         return TRUE;
-    case TRY_EXIT:
-        Close();
-        return TRUE;
-    case TRY_OPEN_LOG:
-        if (auto* pApp = CapsWriterApp::GetInstance()) pApp->OpenLogDir();
-        return TRUE;
-    case TRY_OPEN_HOTWORDS:
-        if (auto* pApp = CapsWriterApp::GetInstance()) pApp->OpenHotwordsFile();
-        return TRUE;
+
+    case TRY_SHOW_WINDOW:   ShowWindow(SW_SHOW); SetForegroundWindow(); return TRUE;
+    case TRY_EXIT:          Close(); return TRUE;
+    case TRY_OPEN_LOG:      if (auto* p = CapsWriterApp::GetInstance()) p->OpenLogDir(); return TRUE;
+    case TRY_OPEN_HOTWORDS: if (auto* p = CapsWriterApp::GetInstance()) p->OpenHotwordsFile(); return TRUE;
     }
     return CWnd::OnCommand(wparam, lparam);
+}
+
+// ---------------------------------------------------------------------------
+// OnNotify — handles TCN_SELCHANGE (tab switch), etc.
+// ---------------------------------------------------------------------------
+
+LRESULT CMainFrame::OnNotify(WPARAM wparam, LPARAM lparam) {
+    auto* pNMH = reinterpret_cast<NMHDR*>(lparam);
+    if (pNMH && pNMH->code == TCN_SELCHANGE) {
+        ApplyTabVisibility();
+        ::InvalidateRect(GetHwnd(), nullptr, TRUE);
+        return 1;  // handled
+    }
+    return CWnd::OnNotify(wparam, lparam);
 }
 
 // ---------------------------------------------------------------------------
@@ -418,7 +469,6 @@ LRESULT CMainFrame::OnMessageReflect(UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         SetTextColor(hdc, color);
         SetBkMode(hdc, TRANSPARENT);
-        // Create brush lazily — matches current lamp color.
         if (!lamp_brush_) lamp_brush_ = CreateSolidBrush(color);
         return reinterpret_cast<LRESULT>(lamp_brush_);
     }
@@ -471,7 +521,6 @@ void CMainFrame::ShowTrayMenu() {
     menu.AppendMenu(MF_STRING, TRY_OPEN_HOTWORDS, L"打开热词文件");
     menu.AppendMenu(MF_SEPARATOR);
     menu.AppendMenu(MF_STRING, TRY_EXIT, L"退出");
-
     SetForegroundWindow();
     int cmd = menu.TrackPopupMenu(TPM_RETURNCMD | TPM_LEFTALIGN, pt.x, pt.y, GetHwnd());
     if (cmd == TRY_SHOW_WINDOW) { ShowWindow(SW_SHOW); SetForegroundWindow(); }
@@ -517,16 +566,14 @@ void CMainFrame::UpdateProgressFromLog(const std::string& line) {
         batch_total_ = std::stoi(m[1].str());
         batch_current_ = 0;
         progress_bar_.SetPos(0);
-        wchar_t buf[128];
-        swprintf_s(buf, L"当前 0 / 总计 %d", batch_total_);
+        wchar_t buf[128]; swprintf_s(buf, L"当前 0 / 总计 %d", batch_total_);
         header_text_.SetWindowText(buf);
     }
     if (std::regex_search(line, m, kProgress)) {
         batch_current_ = std::stoi(m[1].str());
         batch_total_ = std::stoi(m[2].str());
         if (batch_total_ > 0) progress_bar_.SetPos(batch_current_ * 1000 / batch_total_);
-        wchar_t buf[128];
-        swprintf_s(buf, L"当前 %d / 总计 %d", batch_current_, batch_total_);
+        wchar_t buf[128]; swprintf_s(buf, L"当前 %d / 总计 %d", batch_current_, batch_total_);
         header_text_.SetWindowText(buf);
     }
     if (std::regex_search(line, m, kSend)) {
@@ -548,9 +595,7 @@ void CMainFrame::RefreshModelComboBox() {
     current_model_index_ = 0;
     auto* pApp = CapsWriterApp::GetInstance();
     if (!pApp) return;
-    for (auto& m : pApp->current_models) {
-        model_cb_.AddString(m.second.c_str());
-    }
+    for (auto& m : pApp->current_models) model_cb_.AddString(m.second.c_str());
     if (!pApp->current_models.empty()) model_cb_.SetCurSel(0);
 }
 

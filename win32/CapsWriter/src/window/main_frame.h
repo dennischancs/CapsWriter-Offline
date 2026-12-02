@@ -4,6 +4,7 @@
 // Uses CWnd (not CFrame) to avoid CFrame's hard dependency on .rc resources
 // (icon, menu, accelerator) that cause 0xC000041D on startup.
 
+#include "wxx_setup.h"
 #include "wxx_wincore.h"
 #include "wxx_stdcontrols.h"   // CButton, CEdit, CStatic
 #include "wxx_controls.h"      // CComboBox, CProgressBar
@@ -29,6 +30,7 @@ public:
     virtual void OnClose() override;
     virtual void OnDestroy() override;
     virtual BOOL OnCommand(WPARAM wparam, LPARAM lparam) override;
+    virtual LRESULT OnNotify(WPARAM wparam, LPARAM lparam) override;
     virtual LRESULT OnSize(UINT msg, WPARAM wparam, LPARAM lparam) override;
     virtual LRESULT OnMessageReflect(UINT msg, WPARAM wparam, LPARAM lparam) override;
     virtual LRESULT WndProc(UINT msg, WPARAM wparam, LPARAM lparam) override;
@@ -45,6 +47,7 @@ private:
     void CreateBatchPage();
     void CreateSettingsPage();
     void DoLayout();
+    void ApplyTabVisibility();  // Called on TCN_SELCHANGE + DoLayout.
 
     // Message handlers.
     LRESULT HandleTrayMessage(WPARAM wparam, LPARAM lparam);
@@ -59,7 +62,6 @@ private:
 
     // Lamp state.
     Lamp lamp_ = Lamp::Yellow;
-    COLORREF lamp_color_ = RGB(230, 180, 20);
     HBRUSH lamp_brush_ = nullptr;  // One brush per lamp color, reused.
 
     // ---- Native Win32++ controls (all owned by MainFrame) ----
@@ -81,7 +83,17 @@ private:
     Win32xx::CStatic       header_text_;
     Win32xx::CStatic       lamp_static_;
     Win32xx::CListView     log_view_;
-    Win32xx::CStatic       settings_placeholder_;
+
+    // Settings page controls — row of label + edit pairs.
+    Win32xx::CStatic       settings_label_addr_;
+    Win32xx::CEdit         settings_edit_addr_;
+    Win32xx::CStatic       settings_label_port_;
+    Win32xx::CEdit         settings_edit_port_;
+    Win32xx::CStatic       settings_label_threshold_;
+    Win32xx::CEdit         settings_edit_threshold_;
+    Win32xx::CStatic       settings_label_model_;
+    Win32xx::CComboBox     settings_cb_model_;
+    Win32xx::CButton       settings_save_btn_;
 
     // Row layout constants.
     static constexpr int kMargin = 10;
@@ -91,6 +103,7 @@ private:
     static constexpr int IDC_REFRESH_MODEL = 1002;
     static constexpr int IDC_START         = 1003;
     static constexpr int IDC_STOP          = 1004;
+    static constexpr int IDC_SETTINGS_SAVE = 1005;
 
     // Model state.
     int current_model_index_ = 0;
