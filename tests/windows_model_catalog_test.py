@@ -15,6 +15,31 @@ qwen_files = resolver['QWEN_FILES']
 
 
 class WindowsModelCatalogTest(unittest.TestCase):
+    def test_renamed_4bit_is_used_for_explicit_and_automatic_legacy_selection(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            paths = SimpleNamespace(model_dir=Path('models'))
+            qwen = paths.model_dir / 'Qwen3-ASR'
+            args = SimpleNamespace(model_dir=qwen / 'Qwen3-ASR-1.7B', encoder_frontend_fn=qwen_files[0],
+                                   encoder_backend_fn=qwen_files[1], llm_fn=qwen_files[2])
+            renamed = tuple(root / qwen / 'Qwen3-ASR-1.7B-4bit' / name for name in qwen_files)
+            renamed[0].parent.mkdir(parents=True)
+            for file in renamed:
+                file.write_bytes(b'weights')
+            config = root / 'config_server.py'
+            config.write_text("model_type = 'qwen_asr'\n", encoding='utf-8')
+            overlay = Path(batch.__file__).resolve().parent
+            with (patch.object(batch, 'ROOT', root),
+                  patch.object(batch, 'bundled_windows_server_overlay', return_value=overlay),
+                  patch.dict('sys.modules', {'config_server': SimpleNamespace(ModelPaths=paths, Qwen3ASRGGUFArgs=args)})):
+                for choice in ('qwen_asr:auto', 'qwen_asr:legacy'):
+                    self.assertEqual(resolve_qwen(root, paths, args, choice.split(':')[1]), ('legacy', renamed))
+                    for installed in (False, True):
+                        with patch.object(batch, 'windows_model_runtime', return_value=installed):
+                            self.assertEqual(batch.windows_gui_server_model(choice), ('qwen_asr:legacy', overlay))
+                renamed[-1].write_bytes(b'')
+                self.assertEqual(resolve_qwen(root, paths, args, 'legacy')[1][-1], root / args.model_dir / args.llm_fn)
+
     def test_default_finds_complete_weights_and_explicit_choice_does_not_fall_back(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

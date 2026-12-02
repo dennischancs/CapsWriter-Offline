@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 
 // ---------------------------------------------------------------------------
 // Helpers.
@@ -56,7 +57,7 @@ bool WriteCloseChoice(DWORD choice) {
 std::optional<ClosePrompt> PromptForClose(HWND owner) {
     const TASKDIALOG_BUTTON actions[] = {
         {kCloseToTrayButton, L"最小化到托盘\n在后台继续运行，可从托盘恢复窗口。"},
-        {kQuitAppButton, L"退出应用\n结束 CapsWriter 界面和正在进行的批量转录。"},
+        {kQuitAppButton, L"退出应用\n结束当前转录，并关闭此窗口启动的后台服务。"},
     };
     TASKDIALOGCONFIG dialog{};
     dialog.cbSize = sizeof(dialog);
@@ -381,7 +382,7 @@ void CMainFrame::CreateBatchPage() {
         WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0, *this, 0);
     MakeChild(model_cb_, L"COMBOBOX", L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | CBS_DROPDOWNLIST,
-        0, 0, 0, 0, *this, 0);
+        0, 0, 0, 0, *this, IDC_MODEL);
     MakeChild(model_refresh_btn_, L"BUTTON", L"刷新",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         0, 0, 0, 0, *this, IDC_REFRESH_MODEL);
@@ -610,12 +611,12 @@ void CMainFrame::ApplyTabVisibility() {
 // Lamp.
 // ---------------------------------------------------------------------------
 
-void CMainFrame::SetLamp(Lamp color) {
+void CMainFrame::SetLamp(Lamp color, const wchar_t* status) {
     lamp_ = color;
     const auto* text = color == Lamp::Green ? L"Ready"
         : color == Lamp::Yellow ? L"正在准备"
         : color == Lamp::Stopped ? L"服务端已停止" : L"还没准备好";
-    ready_text_.SetWindowText(text);
+    ready_text_.SetWindowText(status ? status : text);
     ::InvalidateRect(lamp_static_.GetHwnd(), nullptr, TRUE);
 }
 
@@ -716,6 +717,13 @@ BOOL CMainFrame::OnCommand(WPARAM wparam, LPARAM lparam) {
         SyncModelCombos();
         return TRUE;
 
+    case IDC_MODEL:
+        if (HIWORD(wparam) == CBN_SELENDOK ||
+            (HIWORD(wparam) == CBN_SELCHANGE && !model_cb_.GetDroppedState())) {
+            HandleModelSelection();
+        }
+        return TRUE;
+
     case IDC_START: {
         auto* pApp = CapsWriterApp::GetInstance();
         if (!pApp || batch_running_ || config_saving_ || warming_up_) return TRUE;
@@ -728,13 +736,6 @@ BOOL CMainFrame::OnCommand(WPARAM wparam, LPARAM lparam) {
             path_edit_.SetSel(0, -1);
             return TRUE;
         }
-
-        // 以当前下拉框选中项为准（combo_ids_ 与下拉框内容一一对应）。
-        int sel = model_cb_.GetCurSel();
-        std::wstring model_w;
-        if (sel > 0 && static_cast<size_t>(sel - 1) < combo_ids_.size())
-            model_w = combo_ids_[sel - 1];
-        selected_model_id_ = model_w;
 
         bool recursive    = (recursive_cb_.GetCheck() == BST_CHECKED);
         bool split_long   = (split_cb_.GetCheck() == BST_CHECKED);
@@ -750,7 +751,7 @@ BOOL CMainFrame::OnCommand(WPARAM wparam, LPARAM lparam) {
         ShowBatchCount({});
         batch_status_.SetWindowText(L"转录中");
         UpdateButtonStates(true);
-        pApp->StartBatch(target, model_w, recursive, split_long, force,
+        pApp->StartBatch(target, selected_model_id_, recursive, split_long, force,
                          hidden, start_server, stop_server);
         return TRUE;
     }
@@ -884,6 +885,7 @@ void CMainFrame::PollConfigOperation() {
     if (model_changed) {
         model_cb_.SetCurSel(-1);
         selected_model_id_.clear();
+        model_switch_pending_ = false;
     }
     if (saved) {
         if (auto* app = CapsWriterApp::GetInstance()) app->RefreshModels();
@@ -904,6 +906,7 @@ void CMainFrame::UpdateConfigControls() {
     settings_cb_model_.EnableWindow(editable && settings_model_ids_.size() > 1);
     settings_save_btn_.EnableWindow(editable && !batch_running_ && !warming_up_);
     settings_reload_btn_.EnableWindow(!config_operation_.valid());
+    model_cb_.EnableWindow(!config_saving_);
     start_btn_.EnableWindow(!batch_running_ && !config_saving_ && !warming_up_);
 }
 
@@ -1160,18 +1163,30 @@ void CMainFrame::BeginModelWarmup() {
     warming_up_ = true;
     SetLamp(Lamp::Yellow);
     UpdateConfigControls();
-    app->WarmUpDefaultModel();
+    app->PrepareModel(app->default_model_id, false, !app->default_model_id.empty());
 }
 
 void CMainFrame::HandleAppMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
     switch (msg) {
     case CapsWriterApp::WM_APP_PREPARE_EXIT:
         warming_up_ = false;
+        if (!switching_model_id_.empty()) {
+            const auto model = std::exchange(switching_model_id_, std::wstring{});
+            const bool ready = lparam == 0;
+            model_switch_failed_ = !ready && selected_model_id_ == model;
+            // If the user returns to the model that just loaded, it is already ready.
+            if (ready && selected_model_id_ == model) model_switch_pending_ = false;
+            SetLamp(ready ? Lamp::Green : Lamp::Red, ready ? L"模型已就绪" : L"模型切换失败");
+            AppendLogLine((ready ? "INFO 模型已就绪 " : "ERROR 模型切换失败 ") +
+                          std::string(model.begin(), model.end()));
+        } else {
+            SetLamp(lparam == 0 ? Lamp::Green : Lamp::Red);
+            if (lparam == 0) AppendLogLine("INFO 后台服务端已就绪");
+            else if (lparam == 3) AppendLogLine("INFO 已跳过后台加载");
+            else AppendLogLine("ERROR 默认模型加载失败，可查看日志后重试转录");
+        }
+        TryBeginModelSwitch();
         UpdateConfigControls();
-        SetLamp(lparam == 0 ? Lamp::Green : Lamp::Red);
-        if (lparam == 0) AppendLogLine("INFO 后台服务端已就绪");
-        else if (lparam == 3) AppendLogLine("INFO 已跳过后台加载");
-        else AppendLogLine("ERROR 默认模型加载失败，可查看日志后重试转录");
         break;
     case CapsWriterApp::WM_APP_LOG: {
         std::unique_ptr<std::string> line(reinterpret_cast<std::string*>(wparam));
@@ -1185,6 +1200,7 @@ void CMainFrame::HandleAppMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
         batch_status_.SetWindowText(batch_exit_label(static_cast<int>(lparam), batch_stopping_));
         if (lamp_ == Lamp::Yellow) SetLamp(Lamp::Red);
         batch_stopping_ = false;
+        TryBeginModelSwitch();
         break;
     }
     case CapsWriterApp::WM_APP_BATCH_STARTED: UpdateButtonStates(true); break;
@@ -1205,7 +1221,7 @@ void CMainFrame::AppendLogLine(const std::string& line) {
         if (plain.starts_with("服务端已在 ") || plain.starts_with("服务端已就绪 ")) {
             SetLamp(Lamp::Green);
             if (!batch_stopping_) batch_status_.SetWindowText(L"转录中");
-        } else if (plain.find("正在重启服务端。") != std::string::npos ||
+        } else if (plain.find("正在重启服务端") != std::string::npos ||
                    plain.find("正在换成") != std::string::npos ||
                    plain.find("正在重启后再用") != std::string::npos) {
             SetLamp(Lamp::Yellow);
@@ -1280,17 +1296,40 @@ void CMainFrame::ShowBatchCount(const BatchCount& count) {
 // Model combos sync.
 // ---------------------------------------------------------------------------
 
+void CMainFrame::HandleModelSelection() {
+    const int index = model_cb_.GetCurSel();
+    if (index < 0 || static_cast<size_t>(index) > combo_ids_.size()) return;
+    auto model = index == 0 ? std::wstring{} : combo_ids_[index - 1];
+    if (model == selected_model_id_ && !model_switch_failed_) return;
+
+    selected_model_id_ = std::move(model);
+    model_switch_failed_ = false;
+    model_switch_pending_ = !selected_model_id_.empty();
+    if (model_switch_pending_ && batch_running_) {
+        AppendLogLine("INFO 当前任务结束后切换到所选模型");
+    }
+    TryBeginModelSwitch();
+}
+
+void CMainFrame::TryBeginModelSwitch() {
+    auto* app = CapsWriterApp::GetInstance();
+    if (!app || !model_switch_pending_ || warming_up_ || batch_running_ || config_saving_) return;
+
+    model_switch_pending_ = false;
+    switching_model_id_ = selected_model_id_;
+    warming_up_ = true;
+    SetLamp(Lamp::Yellow, L"正在切换模型…");
+    AppendLogLine("INFO 正在后台切换到所选模型");
+    UpdateConfigControls();
+    app->PrepareModel(switching_model_id_, true, start_server_cb_.GetCheck() == BST_CHECKED);
+}
+
 void CMainFrame::SyncModelCombos() {
     auto* pApp = CapsWriterApp::GetInstance();
     if (!pApp) return;
     SyncSettingsModels();
 
     // 保留用户当前选择（按 id 匹配），刷新后尽量不跳变。
-    int sel = model_cb_.GetCurSel();
-    std::wstring keep;
-    if (sel > 0 && static_cast<size_t>(sel - 1) < combo_ids_.size())
-        keep = combo_ids_[sel - 1];
-
     combo_ids_.clear();
     model_cb_.ResetContent();
     model_cb_.AddString(L"自动（优先使用后台服务）");
@@ -1300,14 +1339,18 @@ void CMainFrame::SyncModelCombos() {
     }
     int idx = 0;
     for (size_t i = 0; i < combo_ids_.size(); ++i) {
-        if (_wcsicmp(combo_ids_[i].c_str(), keep.c_str()) == 0) {
+        if (_wcsicmp(combo_ids_[i].c_str(), selected_model_id_.c_str()) == 0) {
             idx = static_cast<int>(i) + 1;
             break;
         }
     }
 
     model_cb_.SetCurSel(idx);
-    selected_model_id_ = idx > 0 ? combo_ids_[idx - 1] : L"";
+    if (idx == 0) {
+        selected_model_id_.clear();
+        model_switch_pending_ = false;
+        model_switch_failed_ = false;
+    }
 
     // ComboBox 状态变化后需主动重绘，否则可能没有视觉反馈。
     ::InvalidateRect(model_cb_.GetHwnd(), nullptr, TRUE);

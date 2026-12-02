@@ -760,15 +760,15 @@ def windows_gui_server_model(model):
     """Choose the backend for a GUI startup without saving a temporary choice."""
     if not model:
         return None, None
-    if windows_model_runtime(ROOT):
-        return model, None
+    installed_runtime = windows_model_runtime(ROOT)
     overlay = bundled_windows_server_overlay()
     if not overlay:
-        return None, None
+        return (model if installed_runtime else None), None
     text = (ROOT / 'config_server.py').read_text(encoding='utf-8')
     engine, _, preference = model.partition(':')
-    resolve_qwen = engine == 'qwen_asr' and preference in ('', 'auto')
-    check_flat = engine in ('sensevoice', 'fun_asr_nano') and model == _stock_windows_model(text)
+    resolve_qwen = engine == 'qwen_asr' and preference in ('', 'auto', 'legacy')
+    stock_model = _stock_windows_model(text)
+    check_flat = not installed_runtime and engine in ('sensevoice', 'fun_asr_nano') and model == stock_model
     if resolve_qwen or check_flat:
         import runpy
 
@@ -778,8 +778,14 @@ def windows_gui_server_model(model):
     if resolve_qwen:
         from config_server import Qwen3ASRGGUFArgs
 
-        variant, _ = resolver['qwen_model_files'](ROOT, ModelPaths, Qwen3ASRGGUFArgs, 'auto')
+        variant, files = resolver['qwen_model_files'](ROOT, ModelPaths, Qwen3ASRGGUFArgs, preference or 'auto')
         model = f'qwen_asr:{variant}'
+        # The renamed 4bit folder needs the bundled resolver, even when an
+        # older installed server recognizes the same legacy model ID.
+        if variant == 'legacy' and files != resolver['configured_qwen_files'](ROOT, Qwen3ASRGGUFArgs):
+            return model, overlay
+    if installed_runtime:
+        return model, None
     if check_flat:
         if engine == 'sensevoice':
             directory = ModelPaths.sensevoice_dir
@@ -792,7 +798,7 @@ def windows_gui_server_model(model):
         expected = tuple(ROOT / Path(file) for file in files)
         if tuple(resolver['flat_model_files'](engine, expected, ROOT / Path(directory), prefix)) != expected:
             return model, overlay
-    if model == _stock_windows_model(text):
+    if model == stock_model:
         return None, None
     return model, overlay
 
@@ -1356,10 +1362,10 @@ def prepare_server(start: bool = True, timeout: float = 180, should_stop=None) -
     return f'ready {host}:{port}'
 
 
-def prepare_windows_server(model, timeout=SERVER_WAIT_SECONDS):
-    """Preload the Windows GUI's default model without restarting any live server."""
+def prepare_windows_server(model, timeout=SERVER_WAIT_SECONDS, *, switch_model=False, start=True):
+    """Prepare the Windows GUI service, restarting it only for an explicit model switch."""
     host, port = server_endpoint()
-    if not is_loopback(host):
+    if not switch_model and not is_loopback(host):
         if server_is_up(host, port, timeout=0.4):
             return f'ready {host}:{port}'
         return f'skipped 已配置远程服务端 {host}:{port}'
@@ -1379,8 +1385,11 @@ def prepare_windows_server(model, timeout=SERVER_WAIT_SECONDS):
                 else:
                     print(f'模型: {windows_model_label(model_override or model)}')
 
-        process = ensure_server(True, timeout, before_launch=choose_model, model_override=model_override,
-                                server_overlay=overlay)
+        select_running = None
+        if switch_model:
+            select_running = lambda port: select_windows_server_model(model, port, start, gui=True)
+        process = ensure_server(start, timeout, before_launch=choose_model, select_running=select_running,
+                                model_override=model_override, server_overlay=overlay)
         listeners = windows_listener_processes(port)
         if process is not None:
             try:
@@ -1432,17 +1441,19 @@ def select_windows_server_model(model, port, start, gui):
     except OSError:
         model_is_recorded = False
     configured = config_path.read_text(encoding='utf-8')
-    if gui and not windows_model_runtime(ROOT) and bundled_windows_server_overlay():
-        requested, _ = windows_gui_server_model(model)
+    if gui and bundled_windows_server_overlay():
+        requested, overlay = windows_gui_server_model(model)
         requested = requested or _stock_windows_model(configured)
-        cached = any(private_windows_server_directory(Path(row['Exe']).resolve(), ROOT) for row in listeners)
-        actual = read_loaded_model(recorded) if model_is_recorded else None
-        if not actual and not cached:
-            actual = _stock_windows_model(configured)
-        if requested != actual or config_is_newer_than_server(config_path, started):
-            print(f'正在重启服务端以加载 {windows_model_label(requested)}。')
-            restart_server_for_model(start)
-        return
+        if overlay or not windows_model_runtime(ROOT):
+            cached = any(private_windows_server_directory(Path(row['Exe']).resolve(), ROOT) for row in listeners)
+            actual = read_loaded_model(recorded) if model_is_recorded else None
+            if not actual and not cached and not windows_model_runtime(ROOT):
+                actual = _stock_windows_model(configured)
+            if (requested != actual or (overlay and not cached)
+                    or config_is_newer_than_server(config_path, started)):
+                print(f'正在重启服务端以加载 {windows_model_label(requested)}。')
+                restart_server_for_model(start)
+            return
     apply_windows_model_choice(
         model,
         restart=lambda: restart_server_for_model(start),
@@ -2015,10 +2026,15 @@ def main(argv: list[str] | None = None) -> int:
         prepare_parser = argparse.ArgumentParser(prog=f'{Path(sys.argv[0]).name} --prepare')
         prepare_parser.add_argument('--no-start-server', action='store_true')
         prepare_parser.add_argument('--model', choices=MODEL_ARGUMENTS)
+        prepare_parser.add_argument('--switch-model', action='store_true',
+                                    help='在 Windows 上立即应用所选模型')
         options = prepare_parser.parse_args(incoming[1:])
+        if options.switch_model and (os.name != 'nt' or not options.model):
+            prepare_parser.error('--switch-model 仅适用于 Windows，且需要 --model')
         try:
-            if os.name == 'nt' and not options.no_start_server:
-                message = prepare_windows_server(options.model)
+            if os.name == 'nt' and (options.switch_model or not options.no_start_server):
+                message = prepare_windows_server(options.model, switch_model=options.switch_model,
+                                                 start=not options.no_start_server)
             else:
                 message = prepare_server(start=not options.no_start_server, timeout=SERVER_WAIT_SECONDS)
         except Exception as exc:

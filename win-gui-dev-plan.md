@@ -1,8 +1,8 @@
 # CapsWriter Windows 原生 GUI 开发计划
 
-> **更新日期**：2026-12-02
+> **更新日期**：2026-12-03
 > **当前架构**：Win32++ 框架 + Windows 标准 Common Controls（零自绘）
-> **验收状态**：Windows GUI v2.8 已通过发布检查并发布。第九节记录了验收范围和仍待实机点验的项目。
+> **验收状态**：Windows GUI v2.9 候选包已完成本机验证。第九节记录了候选版验收结果和剩余实机点验项目。
 
 ---
 
@@ -313,16 +313,17 @@ python -m core.tools.config_form apply < JSONstdin
 
 ### 5.3 模型扫描（Windows 原生，无 MLX）
 
-Windows 版根据 `config_server.py` 的模型路径检查所需的非空 ONNX / GGUF 文件，只列出本地可用的模型。列表保留 SenseVoice Small → Fun-ASR Nano → Qwen3-ASR → Paraformer 的顺序。Qwen 可在 Windows 下选择 1.7B 6bit、原版 1.7B 或 0.6B MXFP4，SenseVoice 和 Fun-ASR 也识别旧安装的单层解压目录。模型路径可以使用字面量、标准 `Path` 拼接和已知字段引用。
+Windows 版根据 `config_server.py` 的模型路径检查所需的非空 ONNX / GGUF 文件，只列出本地可用的模型。列表保留 SenseVoice Small → Fun-ASR Nano → Qwen3-ASR → Paraformer 的顺序。Qwen 可在 Windows 下选择 1.7B 6bit、1.7B 4bit 或 0.6B MXFP4，SenseVoice 和 Fun-ASR 也识别旧安装的单层解压目录。模型路径可以使用字面量、标准 `Path` 拼接和已知字段引用。
 
-`resolve_default_model()` 优先选择已有的后台服务。新开服务时沿用设置中仍可用的模型。Qwen 自动规格依次尝试 1.7B 6bit → 原版 1.7B → 0.6B MXFP4。没有可用 Qwen 时沿用原引擎回退顺序。GUI 批量页的显式选择只指定本次服务启动的模型，设置页才保存启动偏好。
+自动模式先复用已有的后台服务。需要新建服务时，`resolve_default_model()` 沿用设置中仍可用的模型。Qwen 自动规格依次尝试 1.7B 6bit → 1.7B 4bit → 0.6B MXFP4。1.7B 4bit 同时支持 `Qwen3-ASR-1.7B-4bit` 和旧目录名 `Qwen3-ASR-1.7B`。没有可用 Qwen 时沿用原引擎回退顺序。GUI 批量页的显式选择只指定本次服务启动的模型，设置页才保存启动偏好。
 
 **自动刷新**：CMainFrame 5s `WM_TIMER` 重扫 `models/`，列表 id/label 有变化才
 `SyncModelCombos()`（批量页 + 设置页两个下拉框同步，选择按 id 保留不跳变）。
 
-**模型加载协议**：`StartBatch` 传 `--model <id>` 给 `batch_transcribe.py`，
-由它按需写入 `config_server.py` 并切换服务。批量页默认选择「自动（优先使用后台服务）」。
+**模型加载协议**：批量页默认选择「自动（优先使用后台服务）」。选择具体模型时，GUI 在后台通过 `--prepare --switch-model --model <id>` 应用模型并报告结果。转录中更改选择会等到当前任务结束，连续更改时只保留最后一个待处理的选择。GUI 批量页切换使用临时配置，设置页负责保存启动偏好。
 启动 GUI 时会在后台检查配置的地址和端口，复用已就绪的服务。新版服务在加载模型前按端口占锁，GUI 的多个助手共用启动锁。旧版服务还在加载时，助手会匹配启动进程和配置的地址、端口，也能识别其他安装目录中使用同一地址和端口的官方旧版服务。如果检测到它退出，就尝试启动默认模型。重复打开窗口、连续转录和停止当前任务都可以沿用已就绪的服务。
+
+缩到托盘会继续运行。退出应用或从托盘退出时，Windows 会清理这个 GUI 实例启动的后台服务及子进程，包括还在加载的服务。独立启动、其他安装目录和远程的服务由各自的启动方管理。
 
 `model_catalog` 回归测试覆盖了普通和自定义目录、残缺与空文件、两种旧解压布局、精确规格和自动回退。新 Qwen 规格使用 Windows 原版 v2.6 推理包装器和配套 DLL 验收。
 
@@ -479,14 +480,17 @@ target_include_directories(capswriter PRIVATE
 
 ### 7.2 构建命令
 
+在仓库根目录用 PowerShell 运行。构建需要能从 PATH 调用的 Windows x64 Python 3.14、CMake，以及装有 C++ 桌面开发组件的 Visual Studio 2026。
+
 ```powershell
-python -m pip install -r requirements-win-gui.txt pyinstaller==6.22.3
-python scripts/build-win-runtime.py --output build/runtime/capswriter-runtime.bin
-$payload = (Resolve-Path build/runtime/capswriter-runtime.bin).Path
-cmake -S win32/CapsWriter -B build/gui -G "Visual Studio 18 2026" -A x64 "-DCAPSWRITER_RUNTIME_PAYLOAD:FILEPATH=$payload"
-cmake --build build/gui --config Release
-python scripts/package-win-gui.py --gui build/gui/Release/capswriter.exe --output build/CapsWriter-Windows-GUI-x64.zip
+.\build-win-gui.ps1
 ```
+
+构建脚本在 `build/gui-venv` 创建独立的 Python 构建环境，生成内嵌助手和原生 GUI，运行 CTest 和 Python 回归，再生成 `build/CapsWriter-Windows-GUI-x64.zip`。
+
+需要清理时，先运行 `.\clean-win-gui.ps1 -WhatIf` 预览，再运行 `.\clean-win-gui.ps1` 删除整个 `build` 目录，包括虚拟环境、ZIP 和测试产物。
+
+窗口和托盘由 C++ 实现。为了让 `CapsWriter.exe` 可直接复制到原版安装目录使用，EXE 内嵌 Python 和配置、批量转录助手。助手处理配置读写、与后台服务通信、热词和字幕输出。识别仍由原版的 `start_server.exe` 完成，音视频解码使用安装目录的 `FFmpeg.exe`。内嵌助手的直接依赖列在 `requirements-win-gui.txt`。
 
 ### 7.3 运行
 
@@ -495,7 +499,7 @@ python scripts/package-win-gui.py --gui build/gui/Release/capswriter.exe --outpu
 .\CapsWriter.exe
 
 # 指定后端根目录
-.\build\gui\Release\capswriter.exe --root "D:\tools\smalltools\CapsWriter-Offline"
+.\build\gui\Release\capswriter.exe --root "C:\Apps\CapsWriter-Offline"
 ```
 
 ### 7.4 DPI 处理
@@ -564,7 +568,7 @@ SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
 ### ✅ 阶段 4：三项缺陷修复（设置页闪退 / 模型自动刷新 / 默认模型优先级）
 
-| # | 测试（配套后端 `D:\tools\smalltools\CapsWriter-Offline`，UI 自动化实测） | 结果 |
+| # | 测试（使用原版 Windows 后端，UI 自动化实测） | 结果 |
 |---|---|---|
 | 1 | 点击「设置」Tab（真实鼠标点击 TCN_SELCHANGE 路径）不再闪退 | ✅ |
 | 2 | 模型列表 5s 定时自动重扫，列表变化才同步 UI，选择不跳变 | ✅ |
@@ -598,10 +602,25 @@ SHA-256 为 `d687a7698802695cdf212a1ad0598dfc186a3540b6940f4710b2ab640a799882`�
 | 设置与界面 | 打包配置助手覆盖读取、保存、重新读取和无效值。设置页验证了 Tab 导航和 Enter 激活。两页在模拟 100% 至 200% 缩放下验证了最小窗口布局及 Segoe UI 字体缩放。 |
 | 日志 | 原生控件测试验证了四档即时筛选、切回 DEBUG 恢复明细、选区和容量限制。发送和转录各自更新当前进度行，切换等级时仍保留条数和状态更新。 |
 | 进程与模型 | 官方 v2.6 后端验证了 SenseVoice 实际转录并生成有效 SRT、TXT、JSON。重复准备和连续转录复用同一监听 PID 及进程组。跨安装目录的官方 v2.6 服务在端口尚未监听时被识别并等待，转录后仍为同一个监听 PID 和同一组四个进程。显式停止自己启动的服务后整组退出，重新启动和停止再次通过。Qwen3-ASR 用 Qwen3-ForcedAligner 生成了逐词时间戳。官方 v2.6 对最后一条 SRT 字幕的结束时间采用估算，可能超过音频时长。 |
-| 新增 Qwen 模型 | 在 v2.6 安装中验证了自动加载 1.7B 6bit、缺少时回退及任务选模。使用最终 EXE 解出的运行组件，实际完成了 SenseVoice、Qwen 1.7B 6bit 和 Qwen 0.6B MXFP4 的转录、切换和服务复用，并核对了输出及原版文件的校验值。GPU 加速数据见 [Windows Qwen3-ASR 模型](docs/windows-qwen-models.md#gpu-实测)。 |
+| 新增 Qwen 模型 | 在 v2.6 安装中验证了自动加载 1.7B 6bit、缺少时回退及任务选模。使用最终 EXE 解出的运行组件，实际完成了 SenseVoice、Qwen 1.7B 6bit 和 Qwen 0.6B MXFP4 的转录、切换和服务复用，并核对了输出及原版文件的校验值。GPU 加速数据见 [Windows Qwen3-ASR 模型](docs/windows-qwen-models.md#上一轮-gpu-实测)。 |
 | 同目录 FFmpeg | 在 PATH 只有 System32 的环境中，用安装目录里的单个 `FFmpeg.exe` 转录 MP3，生成 SRT、TXT 和 JSON。移走该文件时，GUI 提示所需的完整路径，补齐后可直接重试。安装条件见 [Windows 图形界面](docs/windows-gui-install.md)。 |
 
 本地原生与 Python 回归覆盖安装检查、模型发现、并发复用、旧版启动失败恢复及分端口隔离。旧版跨目录服务启动过程中，需要可静态读取的配置才能在开始监听前识别。
+
+模型切换和退出清理已在独立端口验证。真实模型测试先预载 Qwen3-ASR 1.7B 6bit，在转录《白杨礼赞》时改选 0.6B MXFP4。原进程完成字幕后，GUI 才切换模型。退出后服务进程退出，端口关闭。托盘测试确认隐藏窗口时同一服务继续运行，退出时回收由 GUI 启动的服务，复用的独立服务保留。原生进程测试另覆盖加载中强制终止 GUI 的情况。
+
+移除 6bit、将原版 1.7B 目录改名为 `Qwen3-ASR-1.7B-4bit` 后，GUI 在下拉框显示 4bit 和 0.6B MXFP4，并从新目录自动预载 4bit。用《白杨礼赞》验证了字幕生成，转录复用了预载服务，退出 GUI 时服务进程与端口一并回收。
+
+### v2.9 候选版验收
+
+2026-12-03 在 Windows 11 x64 从空构建目录运行 `build-win-gui.ps1`，安装构建依赖、编译和打包均已完成。5 项原生测试和 33 项 Python 回归全部通过，用户也已验证生成的 ZIP 可以使用。
+
+| 范围 | 验收结果 |
+|---|---|
+| 单 EXE 更新 | 在全新解压的官方 v2.6 目录中，用仅含 System32 的 PATH 验证窗口图标、配置读取与保存、缺少 FFmpeg 的提示，以及放入同目录 FFmpeg 后的 MP3 转录。 |
+| 真实模型 | 用《白杨礼赞》验证仅装 4bit 时自动预载并生成 SRT、TXT 和 JSON。转录完成后服务保持就绪且监听进程不变，从托盘退出后进程和端口均已释放。三款模型齐全时，另验证列表显示 1.7B 4bit、0.6B MXFP4 和 SenseVoice Small，启动加载 4bit，切换到另外两款后分别完成转录。 |
+| 托盘与服务 | 自动化操作覆盖首次关闭询问、记住最小化、托盘恢复，以及切换模型后回收旧进程。退出时关闭 GUI 启动的服务，保留独立启动且被复用的服务。 |
+| ZIP | `CapsWriter-Windows-GUI-x64.zip` 共 20,663,827 字节，包含 `CapsWriter.exe`、安装说明、模型说明和两份许可证。解包后的 EXE 与实测文件的 SHA-256 一致。检查了文档、EXE 及内嵌运行时，未发现本机路径、机器名或密钥特征。ZIP 的 SHA-256 为 `957b45cc097ce6f11d5bfb6b59a04a859c9dccbe13fe3e05b81cd3f8fd94db25`。 |
 
 ### 待实机点验
 

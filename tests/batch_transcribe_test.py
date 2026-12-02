@@ -537,6 +537,7 @@ class WindowsModelSwitchTest(unittest.TestCase):
                     patch.object(batch, 'ensure_server') as ensure,
                 ):
                     self.assertTrue(batch.prepare_windows_server('sensevoice').startswith('skipped '))
+                    self.assertTrue(batch.prepare_windows_server('sensevoice', switch_model=True).startswith('skipped '))
                     ensure.assert_not_called()
             finally:
                 lock.release()
@@ -556,6 +557,8 @@ class WindowsModelSwitchTest(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 self.assertTrue(batch.prepare_windows_server('fun_asr_nano').startswith('skipped '))
+                with self.assertRaisesRegex(RuntimeError, '其他安装或程序'):
+                    batch.prepare_windows_server('fun_asr_nano', switch_model=True)
                 self.assertTrue(batch.server_is_up(*endpoint))
             self.assertEqual(config.read_text(encoding='utf-8'), original)
 
@@ -599,6 +602,70 @@ class WindowsModelSwitchTest(unittest.TestCase):
                     with contextlib.redirect_stdout(io.StringIO()):
                         batch.stop_prepared_windows_server(identity[0].split()[1])
                 self.assertFalse(batch.server_is_up(host, port, timeout=0.4))
+
+    def test_explicit_prepare_switches_before_transcription(self):
+        with tempfile.TemporaryDirectory(prefix='CapsWriter 预切换 ') as temp:
+            root = Path(temp).resolve()
+            endpoint = self.unused_endpoint()
+            host, port = endpoint
+            config = root / 'config_server.py'
+            original = "model_type = 'sensevoice'\n"
+            config.write_text(original, encoding='utf-8')
+            marker = root / 'core/server/engines/windows_models.py'
+            marker.parent.mkdir(parents=True)
+            marker.touch()
+            (root / 'start_server.py').write_text(
+                "import os, socket, time\n"
+                "from pathlib import Path\n"
+                "model = os.environ['CAPSWRITER_WIN_MODEL_OVERRIDE']\n"
+                "Path('logs/loaded_model.txt').write_text(model, encoding='utf-8')\n"
+                "with socket.socket() as listener:\n"
+                f"    listener.bind({endpoint!r})\n"
+                "    listener.listen()\n"
+                "    time.sleep(90)\n",
+                encoding='utf-8',
+            )
+
+            def prepare(model, *flags):
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    status = batch.main(['--prepare', '--model', model, *flags])
+                return status, output.getvalue()
+
+            with (
+                patch.object(batch, 'ROOT', root),
+                patch.object(batch, 'server_endpoint', return_value=endpoint),
+                patch.object(batch, 'server_launch_command', return_value=[sys._base_executable, str(root / 'start_server.py')]),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                try:
+                    with self.assertRaises(SystemExit) as argument_error, contextlib.redirect_stderr(io.StringIO()):
+                        batch.main(['--prepare', '--switch-model'])
+                    self.assertEqual(argument_error.exception.code, 2)
+
+                    status, first = prepare('sensevoice')
+                    self.assertEqual(status, 0, first)
+                    self.assertIn(f'ready {host}:{port}', first)
+                    first_pid = re.search(r'^prepared-server (\d+):\d+$', first, re.MULTILINE)[1]
+                    status, blocked = prepare('qwen_asr:1.7b-6bit', '--switch-model', '--no-start-server')
+                    self.assertEqual(status, 1, blocked)
+                    self.assertIn('请勾选启动服务端', blocked)
+                    self.assertEqual(batch.read_loaded_model(), 'sensevoice')
+                    self.assertIn(int(first_pid), {row['Pid'] for row in batch.windows_listener_processes(port)})
+
+                    status, switched = prepare('qwen_asr:1.7b-6bit', '--switch-model')
+                    self.assertEqual(status, 0, switched)
+                    self.assertIn(f'ready {host}:{port}', switched)
+                    second_pid = re.search(r'^prepared-server (\d+):\d+$', switched, re.MULTILINE)[1]
+                    self.assertNotEqual(first_pid, second_pid)
+                    self.assertEqual(batch.read_loaded_model(), 'qwen_asr:1.7b-6bit')
+                    self.assertEqual(config.read_text(encoding='utf-8'), original)
+
+                    status, reused = prepare('qwen_asr:1.7b-6bit', '--switch-model', '--no-start-server')
+                    self.assertEqual(status, 0, reused)
+                    self.assertNotIn('prepared-server ', reused)
+                    self.assertIn(int(second_pid), {row['Pid'] for row in batch.windows_listener_processes(port)})
+                finally:
+                    batch.restart_running_server()
 
     def test_running_batch_lock_can_be_checked_without_stopping_its_owner(self):
         with tempfile.TemporaryDirectory() as temp:

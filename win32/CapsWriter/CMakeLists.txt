@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(CapsWriterGui VERSION 2.8.0 LANGUAGES C CXX)
+project(CapsWriterGui VERSION 2.9.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

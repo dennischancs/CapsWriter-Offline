@@ -264,6 +264,8 @@ const std::initializer_list<ModelFile> kQwenFiles = {
     {L"qwen3_asr_encoder_backend.onnx", "qwen3_asr_gguf_encoder_backend", "encoder_backend_fn"},
     {L"qwen3_asr_llm.gguf", "qwen3_asr_gguf_llm_decode", "llm_fn"},
 };
+const wchar_t kQwen4bitDirectory[] = L"Qwen3-ASR/Qwen3-ASR-1.7B-4bit";
+const wchar_t kQwen4bitLabel[] = L"Qwen3-ASR 1.7B 4bit";
 
 const WindowsModel kWindowsModels[] = {
     {L"sensevoice", L"SenseVoice Small", "sensevoice_dir", L"SenseVoice-Small/Sensevoice-Small-ONNX",
@@ -415,13 +417,20 @@ bool model_files_ready(const fs::path& root, const std::vector<fs::path>& files,
     });
 }
 
-bool model_files_ready(const WindowsModel& model, const fs::path& root, const std::optional<fs::path>& base,
-                       const ModelPathSettings& settings) {
+bool same_windows_path(const fs::path& first, const fs::path& second) {
+    const auto left = first.lexically_normal().make_preferred();
+    const auto right = second.lexically_normal().make_preferred();
+    return ::CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+const wchar_t* installed_model_label(const WindowsModel& model, const fs::path& root,
+                                    const std::optional<fs::path>& base, const ModelPathSettings& settings) {
     const auto standard = base ? std::optional{*base / model.directory} : std::nullopt;
     if (!model.path_setting) {
-        return standard && std::all_of(model.files.begin(), model.files.end(), [&](const auto& file) {
+        const auto ready = standard && std::all_of(model.files.begin(), model.files.end(), [&](const auto& file) {
             return ready_model_file(root / *standard / file.name);
         });
+        return ready ? model.label : nullptr;
     }
     const auto dir = configured_path(settings, std::string("ModelPaths.") + model.path_setting, standard);
     const bool legacy_qwen = std::wstring_view(model.id) == L"qwen_asr:legacy";
@@ -435,21 +444,38 @@ bool model_files_ready(const WindowsModel& model, const fs::path& root, const st
         const auto checked = configured_path(settings, std::string("ModelPaths.") + file.path_setting,
                                              dir ? std::optional{*dir / file.name} : std::nullopt);
         if (!legacy_qwen) {
-            if (!checked || checked->empty()) return false;
+            if (!checked || checked->empty()) return nullptr;
             checked_files.push_back(*checked);
         }
         if (legacy_qwen) {
             const auto name = configured_path(settings, argument_class + "." + file.argument,
                                               checked ? std::optional{checked->filename()} : std::nullopt);
-            if (!argument_dir || !name || name->empty()) return false;
+            if (!argument_dir || !name || name->empty()) return nullptr;
             engine_files.push_back(*argument_dir / *name);
         } else {
             const auto path = configured_path(settings, argument_class + "." + file.argument, *checked);
-            if (!path || path->empty()) return false;
+            if (!path || path->empty()) return nullptr;
             engine_files.push_back(*path);
         }
     }
-    return model_files_ready(root, checked_files, flat_from) && model_files_ready(root, engine_files, flat_from);
+    if (legacy_qwen && standard) {
+        const auto renamed = *base / kQwen4bitDirectory;
+        const auto follows_layout = [&](const fs::path& directory) {
+            return std::equal(engine_files.begin(), engine_files.end(), model.files.begin(), model.files.end(),
+                [&](const auto& configured, const auto& file) {
+                    return same_windows_path(root / configured, root / directory / file.name);
+                });
+        };
+        if (follows_layout(*standard) || follows_layout(renamed)) {
+            const auto ready = std::all_of(model.files.begin(), model.files.end(), [&](const auto& file) {
+                return ready_model_file(root / renamed / file.name);
+            });
+            if (ready) return kQwen4bitLabel;
+        }
+    }
+    const auto ready = model_files_ready(root, checked_files, flat_from) &&
+                       model_files_ready(root, engine_files, flat_from);
+    return ready ? model.label : nullptr;
 }
 
 bool is_qwen_id(std::wstring_view id) {
@@ -469,8 +495,8 @@ std::vector<ModelEntry> installed_model_choices(std::wstring_view root) {
     const auto settings = read_model_path_settings(config_text);
     const auto base = configured_path(settings, "ModelPaths.model_dir", L"models");
     for (const auto& model : kWindowsModels) {
-        if (model_files_ready(model, root_path, base, settings)) {
-            result.push_back({model.id, model.label});
+        if (const auto label = installed_model_label(model, root_path, base, settings)) {
+            result.push_back({model.id, label});
         }
     }
     return result;

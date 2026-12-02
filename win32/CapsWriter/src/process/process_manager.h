@@ -15,6 +15,24 @@ struct ProcessConfig {
     std::wstring exe;          // Path to .exe (or "python.exe" if you use PyInstaller-less).
     std::wstring working_dir;  // If empty → current process working dir.
     std::vector<std::wstring> args;  // argv for the child (exe fills argv[0]; these are 1..n).
+    HANDLE parent_job = nullptr;  // Optional lifetime job shared by this GUI's tasks and servers.
+};
+
+// Owns all task and server descendants started by one GUI. Windows also closes
+// this non-inheritable handle if the GUI is forcibly terminated.
+class ProcessJob {
+public:
+    ProcessJob() = default;
+    ~ProcessJob() { Close(); }
+    ProcessJob(const ProcessJob&) = delete;
+    ProcessJob& operator=(const ProcessJob&) = delete;
+
+    bool Open();
+    void Close();
+    HANDLE get() const { return handle_; }
+
+private:
+    HANDLE handle_ = nullptr;
 };
 
 // Callbacks run on worker threads. Callers post UI changes to their window.

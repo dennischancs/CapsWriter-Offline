@@ -20,7 +20,6 @@ from datetime import timedelta
 from pathlib import Path
 from typing import List, Dict, Union
 
-import typer
 import srt
 from rich import print
 import re 
@@ -175,6 +174,8 @@ def main(files: List[Path]):
         print(f'写入完成：{file}')
 
 if __name__ == '__main__':
+    import typer
+
     typer.run(main)
         
 

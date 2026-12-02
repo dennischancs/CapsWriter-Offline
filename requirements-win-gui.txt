@@ -1,23 +1,11 @@
-# Python dependencies for the Windows GUI's batch client. The ASR server uses
-# the dependencies already included in the official Windows installation.
+# Build the Windows GUI's embedded config and batch helper in a dedicated venv.
+# Realtime recording and the ASR server have their own requirements.
 colorama
-keyboard
-markdown
-numpy
-ollama
-openai
 psutil
-pyclip
-pynput
 pypinyin
 pywin32
 rapidfuzz
-requests
 rich
-sounddevice
-soundfile
 srt
-typer
-tkhtmlview
 watchdog
 websockets

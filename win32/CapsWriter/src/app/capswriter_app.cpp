@@ -200,6 +200,7 @@ ProcessConfig CapsWriterApp::BatchHelperCommand() const {
     cfg.exe = paths_.runtime_exe;
     cfg.working_dir = paths_.root_dir;
     cfg.args = {L"batch", L"--install-root", paths_.root_dir};
+    cfg.parent_job = service_lifetime_.get();
     return cfg;
 }
 
@@ -212,22 +213,27 @@ void CapsWriterApp::ForwardHelperLog(HWND window, std::string line) {
     PostLog(window, std::move(line));
 }
 
-void CapsWriterApp::WarmUpDefaultModel() {
+void CapsWriterApp::PrepareModel(const std::wstring& model_id, bool switch_model, bool start_server) {
+    const HWND window = msg_target_;
+    const auto on_exit = [window](int code) {
+        PostMessageW(window, WM_APP_PREPARE_EXIT, 0, static_cast<LPARAM>(code));
+    };
+    if (!service_lifetime_.Open()) {
+        PostLog(window, "ERROR 无法初始化后台服务进程管理。");
+        on_exit(1);
+        return;
+    }
     auto command = BatchHelperCommand();
     command.args.push_back(L"--prepare");
-    if (!default_model_id.empty())
-        command.args.insert(command.args.end(), {L"--model", default_model_id});
-    else
-        command.args.push_back(L"--no-start-server");
-    const HWND window = msg_target_;
+    if (!model_id.empty()) command.args.insert(command.args.end(), {L"--model", model_id});
+    if (switch_model) command.args.push_back(L"--switch-model");
+    if (!start_server) command.args.push_back(L"--no-start-server");
     prepare_proc_ = std::make_unique<ProcessManager>();
     if (!prepare_proc_->Start(command, [this, window](std::string line) {
             ForwardHelperLog(window, std::move(line));
-        }, [window](int code) {
-            PostMessageW(window, WM_APP_PREPARE_EXIT, 0, static_cast<LPARAM>(code));
-        })) {
-        PostLog(window, "ERROR 无法启动默认模型准备程序，请检查批量转录助手。");
-        PostMessageW(window, WM_APP_PREPARE_EXIT, 0, 1);
+        }, on_exit)) {
+        PostLog(window, "ERROR 无法启动模型准备程序。");
+        on_exit(1);
     }
 }
 
@@ -237,6 +243,12 @@ void CapsWriterApp::StartBatch(const std::wstring& target,
                                 bool recursive, bool split_long, bool force,
                                 bool hidden, bool start_server, bool stop_server) {
     if ((prepare_proc_ && prepare_proc_->running()) || (batch_proc_ && batch_proc_->running())) return;
+
+    if (!service_lifetime_.Open()) {
+        PostLog(msg_target_, "ERROR 无法初始化后台服务进程管理。");
+        PostMessageW(msg_target_, WM_APP_EXIT, 0, 2);
+        return;
+    }
 
     batch_proc_ = std::make_unique<ProcessManager>();
     ProcessConfig cfg = BatchHelperCommand();
@@ -272,7 +284,7 @@ void CapsWriterApp::StartBatch(const std::wstring& target,
     if (!batch_proc_->Start(cfg, show_log, [target_window](int code) {
             PostMessageW(target_window, WM_APP_EXIT, 0, static_cast<LPARAM>(code));
         })) {
-        show_log("ERROR 无法启动批量转录。请检查 batch_transcribe.py 和 Python 环境。");
+        show_log("ERROR 无法启动批量转录程序。");
         PostMessageW(target_window, WM_APP_EXIT, 0, 2);
     }
 }
@@ -314,5 +326,6 @@ bool CapsWriterApp::OpenHotwordsFile(HWND owner) const {
 void CapsWriterApp::Shutdown() {
     if (prepare_proc_) { prepare_proc_->Stop(2000); prepare_proc_.reset(); }
     if (batch_proc_)    { batch_proc_->Stop(2000); batch_proc_.reset(); }
+    service_lifetime_.Close();
     tray_.reset();
 }

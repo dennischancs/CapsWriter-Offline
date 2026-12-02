@@ -53,6 +53,8 @@ def package_gui(gui, output):
         "CapsWriter.exe": gui,
         "README.md": REPO / "docs/windows-gui-install.md",
         "windows-qwen-models.md": REPO / "docs/windows-qwen-models.md",
+        "LICENSE.txt": REPO / "LICENSE",
+        "Win32xx-LICENSE.txt": REPO / "win32/CapsWriter/third_party/Win32xx/LICENSE",
     }
     for name, path in files.items():
         if not path.is_file() or not path.stat().st_size:

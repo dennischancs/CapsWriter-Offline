@@ -1,4 +1,4 @@
-"""Exercise the packaged Windows GUI on a clean official v2.6 installation."""
+"""Smoke test the packaged Windows GUI with temporary installations."""
 
 import argparse
 import base64
@@ -10,14 +10,19 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import uuid
+import winreg
 from zipfile import ZipFile
 
 import commctrl
+import psutil
+from websockets.sync.client import connect
 from websockets.sync.server import serve
 import win32api
 import win32con
@@ -30,9 +35,51 @@ import win32service
 
 IDC_START = 1003
 IDC_SETTINGS_SAVE = 1005
+IDC_MODEL = 1006
 IDC_SETTINGS_RELOAD = 1008
+ID_TRAY_SHOW = 2000
+ID_TRAY_ASK_ON_CLOSE = 2004
 ID_TRAY_QUIT = 2005
+ID_CLOSE_TO_TRAY = 100
+TDM_CLICK_BUTTON = win32con.WM_USER + 102
+TDM_CLICK_VERIFICATION = win32con.WM_USER + 113
 TRANSCRIPT = "独立运行通过。"
+QWEN_6BIT = "qwen_asr:1.7b-6bit"
+QWEN_MXFP4 = "qwen_asr:0.6b-mxfp4"
+
+# Run as a separate process with the same entry-point name and model selection
+# contract as the real backend. The tiny files in this fixture are not weights.
+MOCK_START_SERVER = '''import logging
+import os
+from pathlib import Path
+
+from websockets.sync.server import serve
+from config_server import ModelPaths, Qwen3ASRGGUFArgs, ServerConfig
+from core.server.engines.windows_models import configured_model, model_files_ready, qwen_model_files
+
+
+def report_model(connection):
+    connection.send(model)
+    connection.close()
+
+
+root = Path.cwd()
+engine, preference = configured_model(ServerConfig)
+if engine == "qwen_asr":
+    variant, files = qwen_model_files(root, ModelPaths, Qwen3ASRGGUFArgs, preference)
+    if not model_files_ready(files):
+        raise RuntimeError(f"Missing model fixture files for {variant}: {files}")
+    model = f"{engine}:{variant}"
+else:
+    model = engine
+logging.getLogger("fixture").setLevel(logging.CRITICAL)
+with serve(report_model, ServerConfig.addr, int(ServerConfig.port),
+           subprotocols=["binary"], logger=logging.getLogger("fixture")) as server:
+    (root / "logs" / "loaded_model.txt").write_text(model, encoding="utf-8")
+    with (root / "listening-pids.log").open("a", encoding="utf-8") as log:
+        print(os.getpid(), model, file=log)
+    server.serve_forever()
+'''
 
 send_timeout = ctypes.WinDLL("user32", use_last_error=True).SendMessageTimeoutW
 send_timeout.restype = wintypes.LPARAM
@@ -79,17 +126,20 @@ def wait_for(label, check, seconds=30):
 
 
 @contextmanager
-def desktop_process(exe, cwd, env):
-    """Run the GUI on a desktop we never activate and contain all its children."""
+def desktop_process(exe, cwd, env, *, isolated=True):
+    """Contain the GUI and its children, optionally on a desktop we never activate."""
     name = "CapsWriterSmoke" + uuid.uuid4().hex
-    original = win32service.GetThreadDesktop(win32api.GetCurrentThreadId())
-    desktop = win32service.CreateDesktop(name, 0, win32con.GENERIC_ALL, None)
+    original = win32service.GetThreadDesktop(win32api.GetCurrentThreadId()) if isolated else None
+    desktop = win32service.CreateDesktop(name, 0, win32con.GENERIC_ALL, None) if isolated else None
     try:
         startup = win32process.STARTUPINFO()
-        startup.lpDesktop = name
+        if desktop:
+            startup.lpDesktop = name
         job = win32job.CreateJobObject(None, name)
         limits = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
-        limits["BasicLimitInformation"]["LimitFlags"] = win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        limits["BasicLimitInformation"]["LimitFlags"] = (
+            win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | win32job.JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        )
         win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, limits)
         process, thread, pid, _ = win32process.CreateProcess(
             str(exe), subprocess.list2cmdline([str(exe)]), None, None, False,
@@ -98,7 +148,8 @@ def desktop_process(exe, cwd, env):
         try:
             win32job.AssignProcessToJobObject(job, process)
             win32process.ResumeThread(thread)
-            desktop.SetThreadDesktop()
+            if desktop:
+                desktop.SetThreadDesktop()
             yield process, pid
         finally:
             if win32event.WaitForSingleObject(process, 0) != win32event.WAIT_OBJECT_0:
@@ -107,9 +158,11 @@ def desktop_process(exe, cwd, env):
             job.Close()
             thread.Close()
             process.Close()
-            original.SetThreadDesktop()
+            if original:
+                original.SetThreadDesktop()
     finally:
-        desktop.CloseDesktop()
+        if desktop:
+            desktop.CloseDesktop()
 
 
 def windows_for(pid):
@@ -191,7 +244,7 @@ def point_to_mock(root, port):
         content, count = re.subn(r"(?m)^(    port\s*=\s*)['\"]\d+['\"]",
                                  rf"\g<1>'{port}'", config.read_text(encoding="utf-8"), count=1)
         if count != 1:
-            raise ValueError(f"{name} has no v2.6 port setting")
+            raise ValueError(f"{name} has no quoted port setting")
         config.write_text(content, encoding="utf-8")
 
 
@@ -276,12 +329,220 @@ def verify_gui(exe, cwd, env, root, port, media, media_tool, ffmpeg, received):
             raise
 
 
+@contextmanager
+def close_preference():
+    """Restore the current user's close preference even if the dialog check fails."""
+    name = "CloseBehavior"
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\CapsWriter") as key:
+        try:
+            previous = winreg.QueryValueEx(key, name)
+        except FileNotFoundError:
+            previous = None
+        winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, 0)
+        try:
+            yield key
+        finally:
+            if previous is None:
+                winreg.DeleteValue(key, name)
+            else:
+                value, kind = previous
+                winreg.SetValueEx(key, name, 0, kind, value)
+
+
+def qwen_model_directory(root, variant):
+    return root / "models" / "Qwen3-ASR" / f"Qwen3-ASR-{variant}"
+
+
+def create_model_fixture(root, exe, port):
+    from pip._vendor.distlib.scripts import ScriptMaker
+
+    checkout = Path(__file__).resolve().parents[1]
+    for name in ("config_client.py", "config_server.py", "core/server/app.py",
+                 "core/server/engines/windows_models.py"):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(checkout / name, root / name)
+    shutil.copy2(exe, root / "CapsWriter.exe")
+    point_to_mock(root, port)
+    server_config = root / "config_server.py"
+    server_config.write_text(server_config.read_text(encoding="utf-8").replace(
+        "addr = '0.0.0.0'", "addr = '127.0.0.1'", 1), encoding="utf-8")
+    for variant in ("1.7B-6bit", "1.7B-4bit", "0.6B-MXFP4"):
+        model = qwen_model_directory(root, variant)
+        model.mkdir(parents=True)
+        for name in ("qwen3_asr_encoder_frontend.onnx", "qwen3_asr_encoder_backend.onnx", "qwen3_asr_llm.gguf"):
+            (model / name).write_bytes(b"test fixture")
+    (root / "logs").mkdir()
+    # The launcher runs this named script as a separate Python process, so
+    # listener identity and parent/child cleanup can be verified independently.
+    scripts = root / "launcher"
+    scripts.mkdir()
+    (scripts / "start_server.py").write_text(
+        "#!python\nimport subprocess\nimport sys\nfrom pathlib import Path\n"
+        "sys.exit(subprocess.call([sys.executable, str(Path.cwd() / 'start_server.py')]))\n",
+        encoding="utf-8",
+    )
+    (root / "start_server.py").write_text(MOCK_START_SERVER, encoding="utf-8")
+    maker = ScriptMaker(str(scripts), str(root))
+    maker.executable = subprocess.list2cmdline([sys.executable])
+    maker.force = True
+    launcher, = maker.make("start_server.py")
+    assert Path(launcher) == root / "start_server.exe"
+
+
+def listener_report(root, port, model):
+    try:
+        lines = (root / "listening-pids.log").read_text(encoding="utf-8").splitlines()
+        pid, reported = lines[-1].split()
+        if reported != model:
+            return None
+        with connect(f"ws://127.0.0.1:{port}", subprotocols=["binary"], open_timeout=0.5) as connection:
+            return int(pid) if connection.recv(timeout=0.5) == model else None
+    except (OSError, TimeoutError, IndexError, ValueError):
+        return None
+
+
+def window_and_log(pid):
+    frame = wait_for("CapsWriter window did not open", lambda: frame_on(pid))
+    log, = (hwnd for hwnd in children(frame) if win32gui.GetClassName(hwnd) == "Edit"
+            and win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE) & win32con.ES_READONLY)
+    return frame, log
+
+
+def model_option(combo, name):
+    label = ctypes.create_unicode_buffer(name)
+    index = message(combo, win32con.CB_FINDSTRINGEXACT, -1, ctypes.addressof(label))
+    return index if index < message(combo, win32con.CB_GETCOUNT) else None
+
+
+def verify_switch(frame, log, root, port):
+    wait_for("Automatic preparation did not complete", lambda: "后台服务端已就绪" in window_text(log), 60)
+    first = wait_for("Expected automatic 1.7B 6bit listener", lambda: listener_report(root, port, QWEN_6BIT))
+    old_listener = win32api.OpenProcess(win32con.SYNCHRONIZE, False, first)
+    try:
+        combo = win32gui.GetDlgItem(frame, IDC_MODEL)
+        assert model_option(combo, "Qwen3-ASR 1.7B 4bit") is not None, "The renamed 4bit directory was not detected"
+        index = model_option(combo, "Qwen3-ASR 0.6B MXFP4")
+        assert index is not None, "Installed model was missing from the list"
+        assert message(combo, win32con.CB_SETCURSEL, index) == index
+        message(frame, win32con.WM_COMMAND, IDC_MODEL | (win32con.CBN_SELENDOK << 16), combo)
+        current = wait_for("MXFP4 listener did not start", lambda: listener_report(root, port, QWEN_MXFP4), 60)
+        assert current != first
+        assert win32event.WaitForSingleObject(old_listener, 5000) == win32event.WAIT_OBJECT_0
+        wait_for("The GUI did not report that the selected model was ready",
+                 lambda: f"模型已就绪 {QWEN_MXFP4}" in window_text(log) and win32gui.IsWindowEnabled(
+                     win32gui.GetDlgItem(frame, IDC_START)))
+        print("PASS the model control switched automatic 1.7B 6bit to 0.6B MXFP4 and reaped the old listener",
+              flush=True)
+        return current
+    finally:
+        old_listener.Close()
+
+
+def verify_minimize(frame, pid, root, port, listener, close_key):
+    win32gui.PostMessage(frame, win32con.WM_CLOSE, 0, 0)
+
+    def close_dialog():
+        return next((hwnd for hwnd in windows_for(pid) if win32gui.IsWindowVisible(hwnd)
+                     and win32gui.GetClassName(hwnd) == "#32770"
+                     and win32gui.GetWindow(hwnd, win32con.GW_OWNER) == frame), None)
+
+    try:
+        dialog = wait_for("First close did not ask for a choice", close_dialog, 10)
+    except TimeoutError as exc:
+        preference = winreg.QueryValueEx(close_key, "CloseBehavior")
+        raise TimeoutError(f"{exc} (frame visible: {bool(win32gui.IsWindowVisible(frame))}, "
+                           f"CloseBehavior: {preference[0]})") from exc
+    message(dialog, TDM_CLICK_VERIFICATION, 1)
+    win32gui.PostMessage(dialog, TDM_CLICK_BUTTON, ID_CLOSE_TO_TRAY, 0)
+    wait_for("Close did not hide the window", lambda: not win32gui.IsWindowVisible(frame), 5)
+    assert winreg.QueryValueEx(close_key, "CloseBehavior")[0] == 1
+    assert listener_report(root, port, QWEN_MXFP4) == listener
+    message(frame, win32con.WM_COMMAND, ID_TRAY_SHOW)
+    wait_for("Tray show did not restore the window", lambda: win32gui.IsWindowVisible(frame), 5)
+    win32gui.PostMessage(frame, win32con.WM_CLOSE, 0, 0)
+    wait_for("Remembered close asked again", lambda: not win32gui.IsWindowVisible(frame), 5)
+    assert not close_dialog()
+    message(frame, win32con.WM_COMMAND, ID_TRAY_SHOW)
+    message(frame, win32con.WM_COMMAND, ID_TRAY_ASK_ON_CLOSE)
+    assert winreg.QueryValueEx(close_key, "CloseBehavior")[0] == 0
+    print("PASS first close asked, remembered tray minimization kept the listener, and tray commands restored the window and reset the choice",
+          flush=True)
+
+
+def quit_from_tray(frame, process):
+    win32gui.PostMessage(frame, win32con.WM_COMMAND, ID_TRAY_QUIT, 0)
+    assert win32event.WaitForSingleObject(process, 10000) == win32event.WAIT_OBJECT_0
+    assert win32process.GetExitCodeProcess(process) == 0
+
+
+def exercise_model_lifecycle(exe, root):
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+        create_model_fixture(root, exe, port)
+    exe = root / "CapsWriter.exe"
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith(("PYTHON", "CAPSWRITER_"))}
+    env["LOCALAPPDATA"] = str(root / "Local AppData")
+    # Explorer's notification area is on the interactive desktop.
+    with desktop_process(exe, root, env, isolated=False) as (process, pid):
+        frame, log = window_and_log(pid)
+        try:
+            listener = verify_switch(frame, log, root, port)
+            handle = win32api.OpenProcess(win32con.SYNCHRONIZE, False, listener)
+            try:
+                with close_preference() as close_key:
+                    verify_minimize(frame, pid, root, port, listener, close_key)
+                quit_from_tray(frame, process)
+                # Assert before the harness job closes and performs its own cleanup.
+                assert win32event.WaitForSingleObject(handle, 5000) == win32event.WAIT_OBJECT_0
+                print("PASS tray exit reaped the GUI-owned listener", flush=True)
+            finally:
+                handle.Close()
+        except Exception:
+            for hwnd in windows_for(pid):
+                print(f"Window {win32gui.GetClassName(hwnd)}: {window_text(hwnd)}", flush=True)
+            if win32gui.IsWindow(log):
+                print(window_text(log), flush=True)
+            raise
+
+    with subprocess.Popen([sys.executable, str(root / "start_server.py")], cwd=root, env=env,
+                          creationflags=subprocess.CREATE_NO_WINDOW) as external:
+        try:
+            external_pid = wait_for("External listener did not start", lambda: listener_report(root, port, QWEN_6BIT))
+            # Windows venv python.exe can launch the interpreter as a child process.
+            external_process = psutil.Process(external_pid)
+            assert external_pid == external.pid or external.pid in {parent.pid for parent in external_process.parents()}
+            launches = (root / "listening-pids.log").read_text(encoding="utf-8")
+            with desktop_process(exe, root, env, isolated=False) as (process, pid):
+                frame, log = window_and_log(pid)
+                wait_for("Automatic preparation did not reuse the external listener",
+                         lambda: "后台服务端已就绪" in window_text(log), 60)
+                assert listener_report(root, port, QWEN_6BIT) == external_pid
+                quit_from_tray(frame, process)
+            assert external_process.is_running() and listener_report(root, port, QWEN_6BIT) == external_pid
+            assert (root / "listening-pids.log").read_text(encoding="utf-8") == launches
+            print("PASS GUI startup reused the external listener and tray exit preserved it", flush=True)
+        finally:
+            external.terminate()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("package", type=Path, help="Extracted GUI update ZIP")
-    parser.add_argument("upstream", type=Path, help="Untouched official v2.6 Windows ZIP")
-    parser.add_argument("ffmpeg", type=Path, help="Standalone FFmpeg.exe for this test")
+    parser.add_argument("package", type=Path, nargs="?", help="Extracted GUI update ZIP")
+    parser.add_argument("upstream", type=Path, nargs="?", help="Original Windows ZIP or ZIP of a local installation fixture")
+    parser.add_argument("ffmpeg", type=Path, nargs="?", help="Standalone FFmpeg.exe for this test")
+    parser.add_argument("--model-lifecycle", type=Path, metavar="EXE",
+                        help="Test model switching and server ownership in packaged CapsWriter.exe on the interactive desktop")
     args = parser.parse_args()
+    if args.model_lifecycle:
+        if any((args.package, args.upstream, args.ffmpeg)):
+            parser.error("--model-lifecycle cannot be combined with package, upstream or ffmpeg")
+        with tempfile.TemporaryDirectory(prefix="CapsWriter models ") as temporary:
+            exercise_model_lifecycle(args.model_lifecycle.resolve(), Path(temporary))
+        return
+    if not all((args.package, args.upstream, args.ffmpeg)):
+        parser.error("provide package, upstream and ffmpeg, or use --model-lifecycle")
     with tempfile.TemporaryDirectory(prefix="CapsWriter 中文 ") as temporary:
         exercise(args.package.resolve(), args.upstream.resolve(), args.ffmpeg.resolve(), Path(temporary))
 

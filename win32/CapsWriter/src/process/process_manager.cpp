@@ -1,5 +1,6 @@
 #include "process/process_manager.h"
 #include "process/windows_arguments.h"
+#include <array>
 #include <string>
 #include <string_view>
 #include <algorithm>
@@ -36,6 +37,25 @@ std::wstring helper_environment() {
 
 } // namespace
 
+bool ProcessJob::Open() {
+    if (handle_) return true;
+    handle_ = CreateJobObjectW(nullptr, nullptr);
+    if (!handle_) return false;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (SetInformationJobObject(handle_, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        return true;
+    }
+    Close();
+    return false;
+}
+
+void ProcessJob::Close() {
+    if (!handle_) return;
+    CloseHandle(handle_);
+    handle_ = nullptr;
+}
+
 ProcessManager::ProcessManager() = default;
 
 ProcessManager::~ProcessManager() {
@@ -66,8 +86,8 @@ bool ProcessManager::Start(const ProcessConfig& cfg, OutputCb on_line, ExitCb on
     h_job_ = CreateJobObjectW(nullptr, nullptr);
     if (!h_job_) return false;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    // The Python helper controls server startup in a separate job until the
-    // ready server takes ownership. Ordinary task children stay in this job.
+    // A server can leave the task job to survive cancellation. With a GUI
+    // lifetime job it stays under that outer job until the GUI exits.
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
     if (!SetInformationJobObject(h_job_, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
         CloseAll();
@@ -110,9 +130,13 @@ bool ProcessManager::Start(const ProcessConfig& cfg, OutputCb on_line, ExitCb on
 
     PROCESS_INFORMATION pi{};
     bool created = false;
+    std::array jobs{cfg.parent_job, h_job_};
+    const size_t first_job = cfg.parent_job ? 0 : 1;
     if (attribute_size && InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &attribute_size)) {
+        // Assign the outer job first, so the child joins both jobs before it runs.
         if (UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                                      &h_job_, sizeof(h_job_), nullptr, nullptr)) {
+                                      jobs.data() + first_job,
+                                      (jobs.size() - first_job) * sizeof(HANDLE), nullptr, nullptr)) {
             created = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
                 CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
                 environment.data(), cfg.working_dir.empty() ? nullptr : cfg.working_dir.c_str(),

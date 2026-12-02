@@ -53,6 +53,11 @@ struct Observation {
                exit == expected_code && lines == expected_lines;
     }
 
+    bool WaitForExit() {
+        std::unique_lock lock(mutex);
+        return ready.wait_for(lock, 5s, [this] { return exit.has_value(); });
+    }
+
 private:
     std::mutex mutex;
     std::condition_variable ready;
@@ -81,13 +86,43 @@ int wmain(int argc, wchar_t** argv) {
         return 29;
     }
     if (argc > 1 && std::wstring_view(argv[1]) == L"--hold-with-child") {
-        if (argc != 3 || GetEnvironmentVariableW(L"CAPSWRITER_GUI_TASK_JOB", nullptr, 0) != 2) return 5;
+        if ((argc != 3 && argc != 4) || GetEnvironmentVariableW(L"CAPSWRITER_GUI_TASK_JOB", nullptr, 0) != 2) return 5;
+        // Model the Python launcher's separate endpoint job for a ready server.
+        const bool start_server = argc == 4;
+        const bool ready = start_server && std::wstring_view(argv[3]) == L"--server-ready";
         std::wstring command = L"\"" + std::wstring(argv[2]) + L"\" --hold";
-        STARTUPINFOW startup{};
-        startup.cb = sizeof(startup);
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb = start_server ? sizeof(startup) : sizeof(STARTUPINFOW);
+        HANDLE endpoint_job = nullptr;
+        std::vector<unsigned char> attributes;
+        if (start_server) {
+            endpoint_job = CreateJobObjectW(nullptr, nullptr);
+            if (!endpoint_job) return 7;
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (!SetInformationJobObject(endpoint_job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return 8;
+            SIZE_T bytes = 0;
+            InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+            attributes.resize(bytes);
+            startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data());
+            if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &bytes) ||
+                !UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                                           &endpoint_job, sizeof(endpoint_job), nullptr, nullptr)) return 9;
+        }
         PROCESS_INFORMATION child{};
-        if (!CreateProcessW(argv[2], command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                            nullptr, nullptr, &startup, &child)) return 6;
+        DWORD flags = CREATE_NO_WINDOW;
+        if (start_server) flags |= EXTENDED_STARTUPINFO_PRESENT | CREATE_BREAKAWAY_FROM_JOB;
+        if (!CreateProcessW(argv[2], command.data(), nullptr, nullptr, FALSE, flags,
+                            nullptr, nullptr, &startup.StartupInfo, &child)) return 6;
+        if (start_server) {
+            if (ready) {
+                HANDLE server_reference = nullptr;
+                if (!DuplicateHandle(GetCurrentProcess(), endpoint_job, child.hProcess, &server_reference,
+                                     JOB_OBJECT_QUERY, FALSE, 0)) return 10;
+                CloseHandle(endpoint_job);
+            }
+            DeleteProcThreadAttributeList(startup.lpAttributeList);
+        }
         CloseHandle(child.hThread);
         CloseHandle(child.hProcess);
         std::cout << child.dwProcessId << std::endl;
@@ -113,7 +148,7 @@ int wmain(int argc, wchar_t** argv) {
     const ProcessConfig hold{executable, L"", {L"--hold"}};
     const ProcessConfig legacy{executable, L"", {L"--legacy-progress"}};
     const std::vector<std::string> echo_lines{"verified argv", "final line without newline"};
-    Observation first, stopped, restarted, legacy_log, tree;
+    Observation first, stopped, restarted, legacy_log, tree, independent, ready_server, pending_server, gui_owner;
     ProcessManager process;
 
     if (!process.Start(echo, first.OnLine(), first.OnExit()) ||
@@ -149,4 +184,66 @@ int wmain(int argc, wchar_t** argv) {
     if (!stopped_tree || !tree.WaitForExit(1, {child_line})) {
         return Fail("Stopping a task must terminate its child and report the task exit");
     }
+
+    ProcessJob gui;
+    ProcessManager existing_service;
+    if (!existing_service.Start(hold, independent.OnLine(), independent.OnExit()) ||
+        !independent.WaitForFirstLine("child ready")) {
+        return Fail("The independent service did not start");
+    }
+    if (!gui.Open() ||
+        !process.Start({executable, L"", {L"--hold-with-child", executable, L"--server-ready"}, gui.get()},
+                       ready_server.OnLine(), ready_server.OnExit())) {
+        return Fail("The task could not start in the GUI lifetime job");
+    }
+    const auto server_pid = ready_server.FirstLine();
+    if (server_pid.empty()) return Fail("The server could not leave the task job");
+    HANDLE server = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, std::stoul(server_pid));
+    if (!server) return Fail("The server process was not alive");
+    BOOL member = FALSE;
+    const bool assigned = IsProcessInJob(server, gui.get(), &member) && member;
+    const bool stopped_task = process.Stop(3000) && ready_server.WaitForExit(1, {server_pid});
+    const bool survived_stop = WaitForSingleObject(server, 0) == WAIT_TIMEOUT;
+
+    if (!process.Start({executable, L"", {L"--hold-with-child", executable, L"--server-loading"}, gui.get()},
+                       pending_server.OnLine(), pending_server.OnExit())) {
+        CloseHandle(server);
+        return Fail("An additional task could not start in the same GUI lifetime job");
+    }
+    const auto pending_pid = pending_server.FirstLine();
+    HANDLE loading = pending_pid.empty() ? nullptr : OpenProcess(SYNCHRONIZE, FALSE, std::stoul(pending_pid));
+
+    // Transfer the handle to a stand-in GUI in a separate job. Terminating that
+    // process must close its last lifetime handle without any C++ destructors.
+    ProcessManager gui_process;
+    if (!gui_process.Start(hold, gui_owner.OnLine(), gui_owner.OnExit()) ||
+        !gui_owner.WaitForFirstLine("child ready")) {
+        CloseHandle(server);
+        if (loading) CloseHandle(loading);
+        return Fail("The GUI owner did not start");
+    }
+    HANDLE owner = OpenProcess(PROCESS_DUP_HANDLE, FALSE, gui_process.pid());
+    HANDLE owner_reference = nullptr;
+    const bool transferred = owner && DuplicateHandle(GetCurrentProcess(), gui.get(), owner,
+        &owner_reference, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    if (owner) CloseHandle(owner);
+    gui.Close();
+    const bool running_before_crash = WaitForSingleObject(server, 0) == WAIT_TIMEOUT &&
+        loading && WaitForSingleObject(loading, 0) == WAIT_TIMEOUT;
+    const bool forced_exit = gui_process.Stop(3000) && gui_owner.WaitForExit(1, {"child ready"});
+    const bool stopped_server = WaitForSingleObject(server, 3000) == WAIT_OBJECT_0;
+    CloseHandle(server);
+    const bool stopped_pending = loading && WaitForSingleObject(loading, 3000) == WAIT_OBJECT_0;
+    if (loading) CloseHandle(loading);
+    if (!assigned || !stopped_task || !survived_stop) {
+        return Fail("A ready server must stay in the GUI lifetime job and survive task cancellation");
+    }
+    if (!transferred || !running_before_crash || !forced_exit) {
+        return Fail("The stand-in GUI must own the lifetime job until forcibly terminated");
+    }
+    if (!stopped_server) return Fail("The ready server survived forced GUI termination");
+    if (!loading) return Fail("The server startup fixture did not report a live process");
+    if (!stopped_pending) return Fail("The still-loading server survived forced GUI termination");
+    if (!pending_server.WaitForExit()) return Fail("The active task survived forced GUI termination");
+    if (!existing_service.running()) return Fail("The independent service must survive GUI shutdown");
 }

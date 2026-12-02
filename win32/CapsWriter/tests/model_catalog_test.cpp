@@ -81,6 +81,7 @@ int wmain(int argc, wchar_t** argv) {
     install_funasr(bundled_funasr);
     const fs::path qwen = L"models/Qwen3-ASR/Qwen3-ASR-1.7B";
     const auto six_bit = qwen.parent_path() / L"Qwen3-ASR-1.7B-6bit";
+    const auto four_bit = qwen.parent_path() / L"Qwen3-ASR-1.7B-4bit";
     const auto mxfp4 = qwen.parent_path() / L"Qwen3-ASR-0.6B-MXFP4";
     install_qwen(qwen);
     install_qwen(six_bit);
@@ -93,6 +94,33 @@ int wmain(int argc, wchar_t** argv) {
         "    fun_asr_nano_gguf_dir = model_dir / 'Fun-ASR-Nano' / 'Fun-ASR-Nano-GGUF'\n");
     if (!check({L"sensevoice", L"fun_asr_nano", L"qwen_asr:1.7b-6bit", L"qwen_asr:legacy", L"qwen_asr:0.6b-mxfp4"},
                L"qwen_asr", "quantized models on an untouched v2.6 install")) return 1;
+
+    const auto qwen_17_label = [&]() -> std::wstring {
+        for (const auto& model : installed_model_choices(scratch.native())) {
+            if (model.id == L"qwen_asr:legacy") return model.label;
+        }
+        return {};
+    };
+    install_qwen(four_bit, "");
+    if (qwen_17_label() != L"Qwen3-ASR 1.7B") {
+        std::cerr << "Incomplete 4bit directory replaced the complete legacy model\n";
+        return 1;
+    }
+    install_qwen(four_bit);
+    if (!check({L"sensevoice", L"fun_asr_nano", L"qwen_asr:1.7b-6bit", L"qwen_asr:legacy", L"qwen_asr:0.6b-mxfp4"},
+               L"qwen_asr", "both 1.7B directory names")) return 1;
+    if (qwen_17_label() != L"Qwen3-ASR 1.7B 4bit") {
+        std::cerr << "Complete 4bit directory did not take precedence over the legacy directory\n";
+        return 1;
+    }
+    fs::remove(scratch / qwen / L"qwen3_asr_llm.gguf");
+    fs::remove(scratch / six_bit / L"qwen3_asr_llm.gguf");
+    if (!check({L"sensevoice", L"fun_asr_nano", L"qwen_asr:legacy", L"qwen_asr:0.6b-mxfp4"},
+               L"qwen_asr", "4bit and MXFP4 fallback with missing 6bit and no legacy decoder")) return 1;
+    if (qwen_17_label() != L"Qwen3-ASR 1.7B 4bit") return 1;
+    fs::remove_all(scratch / four_bit);
+    install_qwen(qwen);
+    install_qwen(six_bit);
 
     fs::remove_all(scratch / bundled_sensevoice);
     fs::remove_all(scratch / bundled_funasr);
@@ -167,8 +195,10 @@ int wmain(int argc, wchar_t** argv) {
             "    llm_fn = ";
         make_file(L"config_server.py", config + std::string(decoder) + "\r\n");
     };
+    install_qwen(four_bit.lexically_relative(L"models"));
     configure_custom_qwen("ModelPaths.qwen3_asr_gguf_llm_decode.name");
     if (!check({L"qwen_asr:legacy"}, L"qwen_asr", "renamed Qwen files")) return 1;
+    if (qwen_17_label() != L"Qwen3-ASR 1.7B") return 1;
     configure_custom_qwen("'不存在.gguf'");
     if (!check({}, L"", "missing engine file")) return 1;
     configure_custom_qwen("os.getenv('NON_LITERAL')");

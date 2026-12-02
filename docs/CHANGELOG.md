@@ -1,5 +1,12 @@
 # 更新日志
 
+## Windows GUI v2.9（候选版）
+
+- 自动扫描本地模型，支持 Qwen3-ASR 1.7B 4bit 新旧目录名。可在设置页保存下次启动的默认模型。
+- 在批量页选模型后，空闲时后台加载，有任务时等任务结束再切换。退出 GUI 时回收本窗口启动的服务。托盘模式继续运行，独立启动的服务可供 GUI 复用。
+- 精简 `CapsWriter.exe` 内置的辅助组件。将它放在原版 `start_server.exe`、`start_client.exe` 和 `FFmpeg.exe` 同目录即可使用。
+- 补充 Qwen 量化模型的转录速度、识别准确率和系统、GPU 内存实测。[Windows 模型说明](windows-qwen-models.md#白杨礼赞量化复测)
+
 ## Windows GUI v2.8（2026-12-02）
 
 - 将 `CapsWriter.exe` 放在官方 v2.6 的 `start_server.exe` 和 `start_client.exe` 同目录即可启动。GUI 内置 Python，转录时调用原安装目录里的 `FFmpeg.exe`。

@@ -9,10 +9,9 @@
 #include <string>
 #include <vector>
 #include "app/install_paths.h"
+#include "process/process_manager.h"
 
 class TrayController;
-class ProcessManager;
-struct ProcessConfig;
 
 // Lamp color state (for the colored CStatic indicator).
 enum class Lamp { Red, Yellow, Green, Stopped };
@@ -29,7 +28,7 @@ public:
     // Resolve exe paths + refresh models on startup.
     bool ResolveToolPaths();
     void RefreshModels();
-    void WarmUpDefaultModel();
+    void PrepareModel(const std::wstring& model_id, bool switch_model, bool start_server);
 
     // Start / Stop batch transcription — called by MainFrame button handlers.
     void StartBatch(const std::wstring& target,
@@ -92,6 +91,7 @@ private:
     ProcessConfig BatchHelperCommand() const;
     void ForwardHelperLog(HWND window, std::string line);
     std::unique_ptr<TrayController> tray_;
+    ProcessJob service_lifetime_;
     std::unique_ptr<ProcessManager> prepare_proc_;
     std::unique_ptr<ProcessManager> batch_proc_;
     std::string owned_server_;  // Helper writes the listener identity before posting exit.

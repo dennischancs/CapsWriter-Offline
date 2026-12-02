@@ -6,6 +6,7 @@ import ctypes
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import site
 import struct
 import subprocess
 import sys
@@ -31,7 +32,12 @@ def build_runner(work):
         "--workpath", str(work / "pyinstaller"), "--specpath", str(work),
         "--icon", str(ROOT / "win32/CapsWriter/assets/icon.ico"),
     ]
-    for package in ("config_client", "config_server", "tkinter", "tkinterdnd2", "pystray"):
+    # The shared code also serves the realtime client and the subtitle CLI.
+    # Keep these optional paths out of the GUI even if installed in the venv.
+    for package in (
+        "config_client", "config_server", "core.client.app", "tkinter", "tkinterdnd2",
+        "pystray", "PIL", "numpy", "typer",
+    ):
         command.extend(("--exclude-module", package))
     # Prefer the OpenSSL pair shipped with the Python being frozen. DLLs with
     # identical names on the build machine's PATH can use incompatible exports.
@@ -61,8 +67,9 @@ def add_runtime_notices(runtime):
             break
     else:
         raise RuntimeError(f"Python license missing from {sys.base_prefix}")
-    # Preserve distribution license notices without copying package code or metadata.
-    for directory in dict.fromkeys(Path(prefix) / "Lib/site-packages" for prefix in (sys.base_prefix, sys.prefix)):
+    # Use the build environment's package paths so a venv does not pick up
+    # notices from packages in an excluded base installation.
+    for directory in map(Path, site.getsitepackages()):
         if not directory.is_dir():
             continue
         for metadata in directory.glob("*.dist-info"):

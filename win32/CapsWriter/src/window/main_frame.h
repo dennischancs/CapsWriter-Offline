@@ -62,7 +62,7 @@ public:
     virtual void PreCreate(CREATESTRUCT& cs) override;
 
     // Lamp color set from UI thread.
-    void SetLamp(Lamp color);
+    void SetLamp(Lamp color, const wchar_t* status = nullptr);
     void BeginModelWarmup();
 
 private:
@@ -81,6 +81,8 @@ private:
     void FlushLogProgress();
     void ShowBatchCount(const BatchCount& count);
     void SyncModelCombos();          // Rebuild model + settings combos from app state.
+    void HandleModelSelection();
+    void TryBeginModelSwitch();
     void HandleModelRefreshTimer();  // WM_TIMER: rescan models, sync UI when changed.
     void UpdateButtonStates(bool running);
     void BeginConfigOperation(std::optional<ConfigFields> edited);
@@ -155,6 +157,7 @@ private:
     static constexpr int IDC_START         = 1003;
     static constexpr int IDC_STOP          = 1004;
     static constexpr int IDC_SETTINGS_SAVE = 1005;
+    static constexpr int IDC_MODEL         = 1006;
     static constexpr int IDC_CLOSE_BEHAVIOR = 1007;
     static constexpr int IDC_SETTINGS_RELOAD = 1008;
     static constexpr int IDC_LOG_LEVEL     = 1009;
@@ -162,6 +165,9 @@ private:
     // Model state.
     std::vector<std::wstring> combo_ids_;   // Model ids parallel to model_cb_ items.
     std::wstring selected_model_id_;       // Id of the combo selection (ASCII).
+    std::wstring switching_model_id_;
+    bool model_switch_pending_ = false;
+    bool model_switch_failed_ = false;
     ProgressLog progress_log_;
     std::optional<size_t> send_log_row_;
     std::optional<size_t> transcribe_log_row_;
