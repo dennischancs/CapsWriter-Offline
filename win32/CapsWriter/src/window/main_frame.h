@@ -157,6 +157,7 @@ private:
     static constexpr int IDC_SETTINGS_SAVE = 1005;
     static constexpr int IDC_CLOSE_BEHAVIOR = 1007;
     static constexpr int IDC_SETTINGS_RELOAD = 1008;
+    static constexpr int IDC_LOG_LEVEL     = 1009;
 
     // Model state.
     std::vector<std::wstring> combo_ids_;   // Model ids parallel to model_cb_ items.

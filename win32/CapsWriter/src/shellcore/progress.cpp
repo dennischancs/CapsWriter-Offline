@@ -18,7 +18,7 @@ bool ParseNumber(const LogMatch::value_type& match, T& number) {
 
 std::string_view LogBody(std::string_view line) {
     static const std::regex timestamp(
-        R"(^(?:\[[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?\]|[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?)\s+)");
+        R"(^(?:\[[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]+)?\]|[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]+)?|\[[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?: [AP]M)?\])(?:[ \t]+|$))");
     LogMatch match;
     if (!line.empty() && std::regex_search(line.data(), line.data() + line.size(), match, timestamp)) {
         line.remove_prefix(static_cast<size_t>(match.length()));
@@ -76,18 +76,39 @@ std::string stamp_log_line(std::string_view line) {
     return result;
 }
 
-bool log_line_visible(std::string_view line, LogLevel level) {
+LogLevel log_line_level(std::string_view line) {
     line = LogBody(line);
-    if (line.empty()) return true;
-    static const std::regex prefix(R"(^(DEBUG|INFO|WARNING|ERROR)\b)");
+    const auto first = line.find_first_not_of(" \t");
+    if (first == std::string_view::npos) return LogLevel::Info;
+    line.remove_prefix(first);
+
+    static const std::regex prefix(
+        R"(^(?:\[(DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL)\]|(DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL)(?=$|[ \t:]|：)))");
+    static const std::regex retry(R"(^第 [0-9]+/[0-9]+ 次失败[:：])");
+    static const std::regex offline(R"(^服务端 \S+:[0-9]+ 没开。)");
+    static const std::regex failed_summary(R"(^完成 [0-9]+，跳过 [0-9]+，失败 [1-9][0-9]*。记录: )");
     LogMatch match;
-    if (!std::regex_search(line.data(), line.data() + line.size(), match, prefix)) return true;
-    const std::string_view token(match[1].first, match[1].second);
-    LogLevel found = LogLevel::Error;
-    if (token == "DEBUG") found = LogLevel::Debug;
-    else if (token == "INFO") found = LogLevel::Info;
-    else if (token == "WARNING") found = LogLevel::Warning;
-    return found >= level;
+    auto found = LogLevel::Info;
+    if (std::regex_search(line.data(), line.data() + line.size(), match, prefix)) {
+        const auto& group = match[1].matched ? match[1] : match[2];
+        const std::string_view token(group.first, group.second);
+        if (token == "DEBUG") found = LogLevel::Debug;
+        else if (token == "WARN" || token == "WARNING") found = LogLevel::Warning;
+        else if (token == "ERROR" || token == "CRITICAL") found = LogLevel::Error;
+    } else if (line.starts_with("skipped ") ||
+               std::regex_search(line.data(), line.data() + line.size(), retry)) {
+        found = LogLevel::Warning;
+    } else if (line.starts_with("失败:") || line.starts_with("失败：") ||
+               line.starts_with("未找到 ffmpeg。") || line.starts_with("服务端启动后立刻退出 (code ") ||
+               std::regex_search(line.data(), line.data() + line.size(), offline) ||
+               std::regex_search(line.data(), line.data() + line.size(), failed_summary)) {
+        found = LogLevel::Error;
+    }
+    return found;
+}
+
+bool log_line_visible(std::string_view line, LogLevel level) {
+    return log_line_level(line) >= level;
 }
 
 ProgressEdit ProgressLog::Ingest(std::string_view line) {

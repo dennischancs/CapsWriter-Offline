@@ -43,7 +43,19 @@ bool CheckLog() {
            !log_line_visible("2026-12-02T12:00:01.123 DEBUG details", LogLevel::Info) &&
            log_line_visible(stamped, LogLevel::Info) &&
            log_line_visible(added, LogLevel::Error) &&
-           log_line_visible("    发送进度：60s / 180s", LogLevel::Error);
+           log_line_visible("[12:00:01 PM]   WARN retry", LogLevel::Warning) &&
+           !log_line_visible("WARNING retry", LogLevel::Error) &&
+           log_line_visible("[2026-12-02 12:00:01,123] [CRITICAL] failure", LogLevel::Error) &&
+           log_line_visible("    第 1/2 次失败: 音频发送失败", LogLevel::Warning) &&
+           !log_line_visible("    第 1/2 次失败: 音频发送失败", LogLevel::Error) &&
+           log_line_visible("  失败: 音频发送失败", LogLevel::Error) &&
+           log_line_visible("服务端 127.0.0.1:6016 没开。先运行 start_server.py", LogLevel::Error) &&
+           log_line_visible("完成 1，跳过 0，失败 1。记录: report.json", LogLevel::Error) &&
+           !log_line_visible("完成 1，跳过 0，失败 0。记录: report.json", LogLevel::Warning) &&
+           log_line_visible("    发送进度：60s / 180s", LogLevel::Info) &&
+           !log_line_visible("    发送进度：60s / 180s", LogLevel::Warning) &&
+           !log_line_visible("识别结果：请记录错误、失败和 WARNING", LogLevel::Warning) &&
+           !log_line_visible("ERROR.wav", LogLevel::Warning);
 }
 }
 

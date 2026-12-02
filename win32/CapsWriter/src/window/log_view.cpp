@@ -38,30 +38,66 @@ void CLogView::CreateLog(HWND parent) {
     SetMargins(6, 6);
 }
 
-size_t CLogView::AppendLine(std::wstring_view text) {
-    const auto line = LogLine(text);
+size_t CLogView::AppendLine(std::wstring_view text, LogLevel level) {
+    const size_t id = first_record_id_ + records_.size();
+    auto& record = records_.emplace_back(Record{LogLine(text), level, std::nullopt});
+    record_chars_ += record.text.size();
+    if (level >= level_) record.visible_id = AppendVisible(record.text);
+    TrimHistory();
+    return id;
+}
+
+size_t CLogView::AppendVisible(const std::wstring& text) {
     const size_t id = first_id_ + line_ends_.size();
     const size_t end = line_ends_.empty() ? first_offset_ : line_ends_.back();
     const int length = static_cast<int>(end - first_offset_);
-    line_ends_.push_back(end + line.size());
-    ReplaceText(length, length, line);
-    TrimLog();
+    line_ends_.push_back(end + text.size());
+    ReplaceText(length, length, text);
     return id;
 }
 
 bool CLogView::ReplaceLine(size_t id, std::wstring_view text) {
-    if (id < first_id_ || id - first_id_ >= line_ends_.size()) return false;
-    const size_t index = id - first_id_;
-    const size_t start = index == 0 ? first_offset_ : line_ends_[index - 1];
-    const size_t old_length = line_ends_[index] - start;
-    const auto line = LogLine(text);
-    for (size_t i = index; i < line_ends_.size(); ++i) {
-        line_ends_[i] = line_ends_[i] - old_length + line.size();
+    if (id < first_record_id_ || id - first_record_id_ >= records_.size()) return false;
+    auto& record = records_[id - first_record_id_];
+    record_chars_ -= record.text.size();
+    record.text = LogLine(text);
+    record_chars_ += record.text.size();
+    if (record.visible_id) {
+        const size_t index = *record.visible_id - first_id_;
+        const size_t start = index == 0 ? first_offset_ : line_ends_[index - 1];
+        const size_t old_length = line_ends_[index] - start;
+        for (size_t i = index; i < line_ends_.size(); ++i) {
+            line_ends_[i] = line_ends_[i] - old_length + record.text.size();
+        }
+        const int first = static_cast<int>(start - first_offset_);
+        ReplaceText(first, first + static_cast<int>(old_length), record.text, true);
     }
-    const int first = static_cast<int>(start - first_offset_);
-    ReplaceText(first, first + static_cast<int>(old_length), line, true);
-    TrimLog();
+    TrimHistory();
     return true;
+}
+
+void CLogView::SetLevel(LogLevel level) {
+    if (level == level_) return;
+    level_ = level;
+    std::wstring visible_text;
+    visible_text.reserve(record_chars_);
+    line_ends_.clear();
+    first_id_ = first_offset_ = 0;
+    for (auto& record : records_) {
+        record.visible_id.reset();
+        if (record.level < level_) continue;
+        record.visible_id = line_ends_.size();
+        visible_text += record.text;
+        line_ends_.push_back(visible_text.size());
+    }
+    const bool visible = IsWindowVisible() != FALSE;
+    if (visible) SetRedraw(FALSE);
+    SetWindowText(visible_text.c_str());
+    SendMessage(WM_VSCROLL, SB_BOTTOM, 0);
+    if (visible) {
+        SetRedraw(TRUE);
+        ::RedrawWindow(GetHwnd(), nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_NOERASE);
+    }
 }
 
 void CLogView::ReplaceText(int first, int last, const std::wstring& text, bool replace_line) {
@@ -136,17 +172,23 @@ void CLogView::InvalidateLines(int first, int last) {
     ::InvalidateRect(GetHwnd(), &changed, FALSE);
 }
 
-void CLogView::TrimLog() {
-    const size_t end = line_ends_.back();
-    if (end - first_offset_ <= kMaxText) return;
-
+void CLogView::TrimHistory() {
+    if (record_chars_ <= kMaxText) return;
     const size_t old_start = first_offset_;
-    while (end - first_offset_ > kRetainedText) {
-        first_offset_ = line_ends_.front();
-        line_ends_.pop_front();
-        ++first_id_;
+    while (record_chars_ > kRetainedText) {
+        const auto& record = records_.front();
+        if (record.visible_id) {
+            first_offset_ = line_ends_.front();
+            line_ends_.pop_front();
+            ++first_id_;
+        }
+        record_chars_ -= record.text.size();
+        records_.pop_front();
+        ++first_record_id_;
     }
-    ReplaceText(0, static_cast<int>(first_offset_ - old_start), L"");
+    if (first_offset_ != old_start) {
+        ReplaceText(0, static_cast<int>(first_offset_ - old_start), L"");
+    }
 }
 
 void CLogView::ShowCopyMenu(LPARAM lparam) {

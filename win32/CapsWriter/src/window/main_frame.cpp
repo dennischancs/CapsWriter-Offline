@@ -389,7 +389,7 @@ void CMainFrame::CreateBatchPage() {
         WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0, *this, 0);
     MakeChild(log_level_cb_, L"COMBOBOX", L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | CBS_DROPDOWNLIST,
-        0, 0, 0, 0, *this, 0);
+        0, 0, 0, 0, *this, IDC_LOG_LEVEL);
     log_level_cb_.AddString(L"DEBUG");
     log_level_cb_.AddString(L"INFO");
     log_level_cb_.AddString(L"WARNING");
@@ -688,6 +688,15 @@ void CMainFrame::OnDestroy() {
 BOOL CMainFrame::OnCommand(WPARAM wparam, LPARAM lparam) {
     UINT cmd = LOWORD(wparam);
     switch (cmd) {
+    case IDC_LOG_LEVEL:
+        if (HIWORD(wparam) == CBN_SELCHANGE) {
+            const auto index = log_level_cb_.GetCurSel();
+            if (index >= 0 && index <= static_cast<int>(LogLevel::Error)) {
+                FlushLogProgress();
+                log_view_.SetLevel(static_cast<LogLevel>(index));
+            }
+        }
+        return TRUE;
     case IDC_BROWSE: {
         const auto* app = CapsWriterApp::GetInstance();
         const std::wstring root = app ? app->paths().root_dir : std::wstring{};
@@ -723,8 +732,8 @@ BOOL CMainFrame::OnCommand(WPARAM wparam, LPARAM lparam) {
         // 以当前下拉框选中项为准（combo_ids_ 与下拉框内容一一对应）。
         int sel = model_cb_.GetCurSel();
         std::wstring model_w;
-        if (sel >= 0 && static_cast<size_t>(sel) < combo_ids_.size())
-            model_w = combo_ids_[sel];
+        if (sel > 0 && static_cast<size_t>(sel - 1) < combo_ids_.size())
+            model_w = combo_ids_[sel - 1];
         selected_model_id_ = model_w;
 
         bool recursive    = (recursive_cb_.GetCheck() == BST_CHECKED);
@@ -1011,7 +1020,10 @@ BOOL CMainFrame::PreTranslateMessage(MSG& msg) {
     if (msg.wParam == VK_RETURN && msg.hwnd != GetHwnd()) {
         const LRESULT code = ::SendMessageW(msg.hwnd, WM_GETDLGCODE, msg.wParam,
                                            reinterpret_cast<LPARAM>(&msg));
-        if (code & (DLGC_DEFPUSHBUTTON | DLGC_UNDEFPUSHBUTTON)) return IsDialogMessage(msg);
+        if (code & (DLGC_DEFPUSHBUTTON | DLGC_UNDEFPUSHBUTTON)) {
+            ::SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
+            return TRUE;
+        }
     }
     return FALSE;
 }
@@ -1132,14 +1144,13 @@ void CMainFrame::BeginModelWarmup() {
     auto* app = CapsWriterApp::GetInstance();
     if (!app || warming_up_ || batch_running_) return;
     if (app->default_model_id.empty()) {
-        SetLamp(Lamp::Red);
-        AppendLogLine("INFO 未找到已安装的默认模型，请安装模型后刷新列表。");
-        return;
+        AppendLogLine("INFO 未找到本机模型，正在检查后台服务端");
+    } else {
+        AppendLogLine("INFO 正在后台准备转录服务");
     }
     warming_up_ = true;
     SetLamp(Lamp::Yellow);
     UpdateConfigControls();
-    AppendLogLine("INFO 正在后台加载默认模型");
     app->WarmUpDefaultModel();
 }
 
@@ -1149,7 +1160,7 @@ void CMainFrame::HandleAppMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
         warming_up_ = false;
         UpdateConfigControls();
         SetLamp(lparam == 0 ? Lamp::Green : Lamp::Red);
-        if (lparam == 0) AppendLogLine("INFO 默认模型已就绪");
+        if (lparam == 0) AppendLogLine("INFO 后台服务端已就绪");
         else if (lparam == 3) AppendLogLine("INFO 已跳过后台加载");
         else AppendLogLine("ERROR 默认模型加载失败，可查看日志后重试转录");
         break;
@@ -1198,10 +1209,6 @@ void CMainFrame::AppendLogLine(const std::string& line) {
             SetLamp(Lamp::Red);
         }
     }
-    const auto level_index = log_level_cb_.GetCurSel();
-    const auto level = level_index >= 0 && level_index <= static_cast<int>(LogLevel::Error)
-        ? static_cast<LogLevel>(level_index) : LogLevel::Info;
-    if (!log_line_visible(plain, level)) return;
     const auto edit = progress_log_.Ingest(plain);
     if (edit.action == ProgressAction::Drop) return;
     const auto stamped = stamp_log_line(plain);
@@ -1234,7 +1241,7 @@ void CMainFrame::AppendLogLine(const std::string& line) {
         return;
     }
     FlushLogProgress();
-    const auto row = log_view_.AppendLine(w);
+    const auto row = log_view_.AppendLine(w, log_line_level(plain));
     if (edit.kind == ProgressKind::Send) send_log_row_ = row;
     if (edit.kind == ProgressKind::Transcribe) transcribe_log_row_ = row;
 }
@@ -1271,35 +1278,27 @@ void CMainFrame::SyncModelCombos() {
 
     // 保留用户当前选择（按 id 匹配），刷新后尽量不跳变。
     int sel = model_cb_.GetCurSel();
-    std::wstring keep = selected_model_id_;
-    if (sel >= 0 && static_cast<size_t>(sel) < combo_ids_.size())
-        keep = combo_ids_[sel];
+    std::wstring keep;
+    if (sel > 0 && static_cast<size_t>(sel - 1) < combo_ids_.size())
+        keep = combo_ids_[sel - 1];
 
     combo_ids_.clear();
     model_cb_.ResetContent();
+    model_cb_.AddString(L"自动（优先使用后台服务）");
     for (auto& m : pApp->current_models) {
         combo_ids_.push_back(m.first);
         model_cb_.AddString(m.second.c_str());
     }
-    if (combo_ids_.empty()) {
-        selected_model_id_.clear();
-        return;
-    }
-
-    // 期望选择：用户原选择 → 应用默认模型（config 当前项，qwen auto 按内存解析，
-    // 否则取优先级排序后的第一项）→ 优先级第一项。
-    std::wstring want = keep;
-    if (want.empty()) want = pApp->default_model_id;
-    if (want.empty()) want = combo_ids_.front();
-
-    int idx = -1;
+    int idx = 0;
     for (size_t i = 0; i < combo_ids_.size(); ++i) {
-        if (_wcsicmp(combo_ids_[i].c_str(), want.c_str()) == 0) { idx = static_cast<int>(i); break; }
+        if (_wcsicmp(combo_ids_[i].c_str(), keep.c_str()) == 0) {
+            idx = static_cast<int>(i) + 1;
+            break;
+        }
     }
-    if (idx < 0) idx = 0;  // 原选择已不存在 → 默认/优先级第一项
 
     model_cb_.SetCurSel(idx);
-    selected_model_id_ = combo_ids_[idx];
+    selected_model_id_ = idx > 0 ? combo_ids_[idx - 1] : L"";
 
     // ComboBox 状态变化后需主动重绘，否则可能没有视觉反馈。
     ::InvalidateRect(model_cb_.GetHwnd(), nullptr, TRUE);

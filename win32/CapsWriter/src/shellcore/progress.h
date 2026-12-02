@@ -17,6 +17,7 @@ const wchar_t* batch_exit_label(int code, bool stopped_by_user);
 enum class LogLevel { Debug, Info, Warning, Error };
 
 std::string stamp_log_line(std::string_view plain_line);
+LogLevel log_line_level(std::string_view plain_line);
 bool log_line_visible(std::string_view plain_line, LogLevel level);
 
 enum class ProgressKind { Send, Transcribe };
