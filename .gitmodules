@@ -1,0 +1,6 @@
+[submodule "win32/CapsWriter/third_party/Win32xx"]
+	path = win32/CapsWriter/third_party/Win32xx
+	url = https://github.com/DavidNash2024/Win32xx.git
+[submodule "win32/CapsWriter/third_party/wil"]
+	path = win32/CapsWriter/third_party/wil
+	url = https://github.com/microsoft/wil.git
