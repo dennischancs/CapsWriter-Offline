@@ -6,6 +6,10 @@ from ctypes import wintypes
 import socket
 
 
+def server_port_mutex_name(port):
+    return f'Global\\CapsWriterServerPort-{int(port)}'
+
+
 def port_is_available(addr, port):
     """Check for a listener that does not participate in our named mutex."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
@@ -34,7 +38,7 @@ def server_port_guard(port):
     kernel.CloseHandle.restype = wintypes.BOOL
     # The kernel keeps the name alive while the server holds this handle, even
     # before a model has loaded and the TCP port has become reachable.
-    mutex = kernel.CreateMutexW(None, False, f'Global\\CapsWriterServerPort-{port}')
+    mutex = kernel.CreateMutexW(None, False, server_port_mutex_name(port))
     error = ctypes.get_last_error()
     if not mutex:
         raise ctypes.WinError(error)
