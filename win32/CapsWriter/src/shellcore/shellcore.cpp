@@ -242,33 +242,91 @@ namespace {
 struct WindowsModel {
     const wchar_t* id;
     const wchar_t* label;
+    const char* path_setting;
     const wchar_t* directory;
     std::initializer_list<const wchar_t*> files;
 };
 
 // Keep the required files aligned with ModelPaths and check_model.py.
 const WindowsModel kWindowsModels[] = {
-    {L"sensevoice", L"SenseVoice Small", L"SenseVoice-Small/Sensevoice-Small-ONNX",
+    {L"sensevoice", L"SenseVoice Small", "sensevoice_dir", L"SenseVoice-Small/Sensevoice-Small-ONNX",
         {L"SenseVoice-Encoder.fp16.onnx", L"SenseVoice-CTC.fp16.onnx", L"tokenizer.bpe.model"}},
-    {L"fun_asr_nano", L"Fun-ASR Nano", L"Fun-ASR-Nano/Fun-ASR-Nano-GGUF",
+    {L"fun_asr_nano", L"Fun-ASR Nano", "fun_asr_nano_gguf_dir", L"Fun-ASR-Nano/Fun-ASR-Nano-GGUF",
         {L"Fun-ASR-Nano-Encoder-Adaptor.fp16.onnx", L"Fun-ASR-Nano-CTC.fp16.onnx",
          L"Fun-ASR-Nano-Decoder.q5_k.gguf", L"tokens.txt"}},
-    {L"qwen_asr", L"Qwen3-ASR 1.7B", L"Qwen3-ASR/Qwen3-ASR-1.7B",
+    {L"qwen_asr", L"Qwen3-ASR 1.7B", "qwen3_asr_gguf_dir", L"Qwen3-ASR/Qwen3-ASR-1.7B",
         {L"qwen3_asr_encoder_frontend.onnx", L"qwen3_asr_encoder_backend.onnx", L"qwen3_asr_llm.gguf"}},
-    {L"paraformer", L"Paraformer",
+    {L"paraformer", L"Paraformer", "paraformer_dir",
         L"Paraformer/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-onnx",
         {L"model.onnx", L"tokens.txt"}},
 };
+
+using ModelPathSettings = std::vector<std::pair<std::string, std::string>>;
+
+ModelPathSettings read_model_path_settings(std::string_view config) {
+    static const std::regex class_start(R"(^class\s+ModelPaths\b.*:\s*(#.*)?$)");
+    static const std::regex assignment(R"(^[ \t]+([a-zA-Z0-9_]+)\s*=\s*(.*?)\s*\r?$)");
+    std::istringstream stream{std::string(config)};
+    ModelPathSettings settings;
+    std::string line;
+    bool in_model_paths = false;
+    while (std::getline(stream, line)) {
+        if (!in_model_paths) {
+            in_model_paths = std::regex_match(line, class_start);
+            continue;
+        }
+        if (line.empty() || line.front() == '\r' || line.front() == '#') continue;
+        if (line.front() != ' ' && line.front() != '\t') break;
+        std::smatch match;
+        if (std::regex_match(line, match, assignment)) settings.emplace_back(match[1], match[2]);
+    }
+    return settings;
+}
+
+std::optional<fs::path> configured_directory(const ModelPathSettings& settings, std::string_view setting,
+                                              const fs::path& fallback, const fs::path& model_base = {}) {
+    auto found = std::find_if(settings.rbegin(), settings.rend(), [&](const auto& value) {
+        return value.first == setting;
+    });
+    if (found == settings.rend()) return fallback;
+
+    // ModelPaths uses pathlib joins. Read literal paths without executing Python at GUI startup.
+    static const std::regex explicit_path(R"re(^Path\([ \t]*(?:r?(['\"])(.*?)\1[ \t]*)?\)[ \t]*)re");
+    static const std::regex relative_path(R"(^model_dir\b[ \t]*)");
+    static const std::regex path_part(R"re(^/[ \t]*r?(['\"])(.*?)\1[ \t]*)re");
+    std::smatch match;
+    std::string expression = found->second;
+    fs::path result;
+    if (std::regex_search(expression, match, explicit_path)) {
+        result = fs::path(std::u8string(match[2].first, match[2].second));
+    } else if (!model_base.empty() && std::regex_search(expression, match, relative_path)) {
+        result = model_base;
+    } else {
+        return std::nullopt;
+    }
+    expression = match.suffix().str();
+    while (std::regex_search(expression, match, path_part)) {
+        result /= fs::path(std::u8string(match[2].first, match[2].second));
+        expression = match.suffix().str();
+    }
+    if (!expression.empty() && expression.front() != '#') return std::nullopt;
+    return result;
+}
 } // namespace
 
 std::vector<ModelEntry> installed_model_choices(std::wstring_view root) {
     std::vector<ModelEntry> result;
-    const auto base = fs::path(root) / L"models";
+    const fs::path root_path(root);
+    const auto config_text = read_file_text((root_path / L"config_server.py").native()).value_or("");
+    const auto settings = read_model_path_settings(config_text);
+    const auto base = configured_directory(settings, "model_dir", L"models");
+    if (!base) return result;
     for (const auto& model : kWindowsModels) {
-        const auto dir = base / model.directory;
+        const auto dir = configured_directory(settings, model.path_setting, *base / model.directory, *base);
+        if (!dir) continue;
         const bool installed = std::all_of(model.files.begin(), model.files.end(), [&](const wchar_t* file) {
             std::error_code error;
-            const auto path = dir / file;
+            const auto path = root_path / *dir / file;
             return fs::is_regular_file(path, error) && fs::file_size(path, error) > 0 && !error;
         });
         if (installed) result.push_back({model.id, model.label});
@@ -301,7 +359,7 @@ std::optional<std::string> read_model_choice(std::string_view config_text) {
     std::string text(config_text);
 
     // model_type = '...'
-    static const std::regex kType(R"(model_type\s*=\s*['\"]([A-Za-z0-9_]+)['\"])");
+    static const std::regex kType(R"(^[ \t]*model_type\s*=\s*['\"]([A-Za-z0-9_]+)['\"])", std::regex::multiline);
     std::smatch m;
     if (!std::regex_search(text, m, kType)) return std::nullopt;
     std::string engine = m[1].str();
