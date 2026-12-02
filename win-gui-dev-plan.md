@@ -582,6 +582,12 @@ SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 | 7 | 日志 UTF-8 正确解码（修复 GBK 乱码） | ✅ |
 | 8 | Windows 不依赖 macOS MLX（GUI 目录去掉量化变体；batch 脚本 mlx 导入加回退） | ✅ |
 
+**视觉现代化**（保持 Win32++ 原生控件，不换框架）：
+- 全控件 Segoe UI 10pt（标题/状态灯 11pt 半粗体），弃用系统默认 MS Shell Dlg
+- 柔和浅灰背景 `RGB(247,248,250)` + 深灰文字 `RGB(52,56,64)`，状态灯彩色圆点
+- 布局重排：边距 10→24，行高分行分组（路径行 / 选项行 / 模型+日志行带小标签 / 操作行），
+  控件行高 28→34-40，日志区占满剩余空间
+
 ### 📋 待完善（Post-release）
 
 - [ ] ConfigBridge：完整 dump/apply 流程（设置页「写入配置」当前是占位提示）
@@ -717,6 +723,14 @@ Python 后端（`-u`）管道输出 UTF-8，`AtoW` 走 ANSI(CP_ACP=GBK)。
 `WM_APP_START_BATCH`；`HandleAppMessage` 若不处理该消息，tuple 泄漏、
 转录永远不开始。同理 `WM_APP_EXIT` 不处理则「开始转录」按钮永远禁用。
 **新增 POST_MSG 的同时必须在 HandleAppMessage 增加对应 case 并 delete 指针载荷。**
+
+### 10.12 自定义背景色时，WM_CTLCOLOR* 必须在父窗口 WndProc 直接拦截
+Win32++ 会把 WM_CTLCOLORSTATIC/BTN 先反射给子控件，但 CStatic/CButton
+的默认 `OnMessageReflect` 返回 0（不处理），随后父窗口直接走 `break` →
+DefWindowProc 默认配色。因此在父窗口重写 `OnMessageReflect` **收不到**这些消息
+（它只服务于"父窗口自身是子窗口"的场景）。正确做法：在 `WndProc` override 里、
+调用 `CWnd::WndProc` 之前直接处理并返回背景画刷，否则灰底窗口上的
+STATIC 文字和 CHECKBOX 会残留白色/默认色块。
 
 ---
 

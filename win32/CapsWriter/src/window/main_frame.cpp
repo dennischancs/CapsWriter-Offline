@@ -22,6 +22,16 @@ static constexpr int TRY_EXIT          = 2003;
 // Helpers.
 // ---------------------------------------------------------------------------
 
+// 现代视觉常量 — 柔和浅灰背景 + 深灰文字，避免原生纯白的生硬感。
+namespace {
+constexpr COLORREF kBgColor   = RGB(247, 248, 250);
+constexpr COLORREF kTextColor = RGB(52, 56, 64);
+HBRUSH UiBgBrush() {
+    static HBRUSH s_brush = CreateSolidBrush(kBgColor);
+    return s_brush;
+}
+}
+
 static HWND MakeChild(Win32xx::CWnd& wnd, LPCTSTR cls, LPCTSTR text,
     DWORD style, int x, int y, int w, int h, Win32xx::CWnd& parent, UINT id) {
     return wnd.CreateEx(0, cls, text, style, x, y, w, h,
@@ -36,7 +46,7 @@ CMainFrame::CMainFrame() {}
 
 void CMainFrame::PreRegisterClass(WNDCLASS& wc) {
     wc.lpszClassName = L"CapsWriterMainWnd";
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.hbrBackground = UiBgBrush();  // 柔和浅灰，替代刺眼的 COLOR_WINDOW
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
     wc.hInstance     = GetModuleHandleW(nullptr);
     wc.hIcon         = LoadIconW(nullptr, IDI_APPLICATION);  // OnCreate replaces with real icon
@@ -83,6 +93,16 @@ int CMainFrame::OnCreate(CREATESTRUCT& cs) {
     CreateBatchPage();
     CreateSettingsPage();
 
+    // 现代字体 — Segoe UI 替代系统默认 MS Shell Dlg，观感立刻现代化。
+    // -13px ≈ 10pt；标题/状态灯用 -15px 半粗体。
+    font_ = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    font_bold_ = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    ApplyFonts();
+
     if (auto* pApp = CapsWriterApp::GetInstance()) {
         pApp->SetMsgTarget(GetHwnd());
         pApp->AttachTray(GetHwnd());
@@ -122,12 +142,16 @@ void CMainFrame::CreateBatchPage() {
     MakeChild(browse_btn_, L"BUTTON", L"打开",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
         0, 0, 0, 0, *this, IDC_BROWSE);
+    MakeChild(model_label_, L"STATIC", L"模型",
+        WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0, *this, 0);
     MakeChild(model_refresh_btn_, L"BUTTON", L"刷新",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
         0, 0, 0, 0, *this, IDC_REFRESH_MODEL);
     MakeChild(model_cb_, L"COMBOBOX", L"",
         WS_CHILD | WS_VISIBLE | WS_BORDER | CBS_DROPDOWNLIST,
         0, 0, 0, 0, *this, 0);
+    MakeChild(log_label_, L"STATIC", L"日志",
+        WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0, *this, 0);
     MakeChild(log_level_cb_, L"COMBOBOX", L"",
         WS_CHILD | WS_VISIBLE | WS_BORDER | CBS_DROPDOWNLIST,
         0, 0, 0, 0, *this, 0);
@@ -215,7 +239,7 @@ void CMainFrame::CreateSettingsPage() {
 }
 
 // ---------------------------------------------------------------------------
-// DoLayout — absolute pixel coordinates (flexible width, no hard-coded overflow).
+// DoLayout — 现代留白布局：大边距、分行分组、充足行高。
 // ---------------------------------------------------------------------------
 
 void CMainFrame::DoLayout() {
@@ -224,74 +248,75 @@ void CMainFrame::DoLayout() {
     int H = client.Height();
 
     // Tab strip at top.
-    int tab_h = 32;
+    int tab_h = 36;
     tab_.MoveWindow(0, 0, W, tab_h);
 
     int page_top = tab_h;
-    int y = page_top + kMargin;
-    int row_h = 28;
+    int y = page_top + 24;
 
     // ---- Batch page ----
-    // Row 0 — shrink control widths to fit within W (was hard-coded to 860+200).
-    int avail_row0 = W - 2 * kMargin;  // ~940
-    int edit_w = std::min(420, avail_row0 - 250);
-    path_edit_.MoveWindow(kMargin, y, edit_w, row_h);
-    browse_btn_.MoveWindow(kMargin + edit_w + 10, y, 70, row_h);
-    model_refresh_btn_.MoveWindow(kMargin + edit_w + 90, y, 60, row_h);
-    int remaining = W - (kMargin + edit_w + 90 + 60 + 10) - kMargin;  // ~290
-    int cb_w = std::max(120, (remaining - 120) / 2);
-    model_cb_.MoveWindow(kMargin + edit_w + 160, y, cb_w, row_h + 4);
-    log_level_cb_.MoveWindow(kMargin + edit_w + 160 + cb_w + 10, y, cb_w, row_h + 4);
-    y += row_h + 12;
+    // Row A — 目标路径 + 打开（右侧对齐）。
+    const int btn_w = 92, row_h = 34;
+    int browse_x = W - kMargin - btn_w;
+    path_edit_.MoveWindow(kMargin, y, std::max(120, browse_x - kMargin - 12), row_h);
+    browse_btn_.MoveWindow(browse_x, y, btn_w, row_h);
+    y += row_h + 18;
 
-    // Row 1 — checkboxes.
+    // Row B — 选项复选框（等分六列，行高加大到 30）。
     int per_cb = (W - 2 * kMargin) / 6;
-    recursive_cb_.MoveWindow(kMargin + 0*per_cb, y, per_cb, 20);
-    force_cb_.MoveWindow(kMargin + 1*per_cb, y, per_cb, 20);
-    split_cb_.MoveWindow(kMargin + 2*per_cb, y, per_cb, 20);
-    hidden_cb_.MoveWindow(kMargin + 3*per_cb, y, per_cb, 20);
-    start_server_cb_.MoveWindow(kMargin + 4*per_cb, y, per_cb, 20);
-    stop_server_cb_.MoveWindow(kMargin + 5*per_cb, y, per_cb, 20);
-    y += 30;
+    recursive_cb_.MoveWindow(kMargin + 0 * per_cb, y, per_cb, 30);
+    force_cb_.MoveWindow(kMargin + 1 * per_cb, y, per_cb, 30);
+    split_cb_.MoveWindow(kMargin + 2 * per_cb, y, per_cb, 30);
+    hidden_cb_.MoveWindow(kMargin + 3 * per_cb, y, per_cb, 30);
+    start_server_cb_.MoveWindow(kMargin + 4 * per_cb, y, per_cb, 30);
+    stop_server_cb_.MoveWindow(kMargin + 5 * per_cb, y, per_cb, 30);
+    y += 30 + 18;
 
-    // Row 2 — buttons + lamp + header + progress.
-    int progress_x = kMargin + 240 + 30 + 300 + 20;  // after buttons(110+110) + lamp(30) + header(300)
-    start_btn_.MoveWindow(kMargin, y, 110, 32);
-    stop_btn_.MoveWindow(kMargin + 120, y, 110, 32);
-    lamp_static_.MoveWindow(kMargin + 240, y, 30, 32);
-    header_text_.MoveWindow(kMargin + 275, y, 300, 32);
-    progress_bar_.MoveWindow(progress_x, y, W - kMargin - progress_x, 20);
-    y += 40;
+    // Row C — 模型（左）+ 日志级别（右）。带小标签，语义更清晰。
+    int label_w = 46;
+    model_label_.MoveWindow(kMargin, y + 6, label_w, 24);
+    model_cb_.MoveWindow(kMargin + label_w + 6, y, 240, 34);
+    model_refresh_btn_.MoveWindow(kMargin + label_w + 6 + 252, y, 76, 34);
+    int log_cb_w = 150;
+    int log_cb_x = W - kMargin - log_cb_w;
+    log_label_.MoveWindow(log_cb_x - label_w - 6, y + 6, label_w, 24);
+    log_level_cb_.MoveWindow(log_cb_x, y, log_cb_w, 34);
+    y += 34 + 22;
 
-    // Log view — fills remaining space.
-    int log_top = y;
-    int log_h = H - log_top - kMargin;
-    if (log_h < 50) log_h = 50;
-    log_view_.MoveWindow(kMargin, log_top, W - 2 * kMargin, log_h);
+    // Row D — 操作区：开始/停止 + 状态灯 + 标题 + 进度条。
+    start_btn_.MoveWindow(kMargin, y, 140, 40);
+    stop_btn_.MoveWindow(kMargin + 152, y, 140, 40);
+    int lamp_x = kMargin + 152 + 140 + 18;
+    lamp_static_.MoveWindow(lamp_x, y + 8, 36, 26);
+    int header_x = lamp_x + 50;
+    header_text_.MoveWindow(header_x, y + 8, 230, 26);
+    int progress_x = header_x + 242;
+    int progress_w = W - kMargin - progress_x;
+    if (progress_w > 60) progress_bar_.MoveWindow(progress_x, y + 10, progress_w, 24);
+    else header_text_.MoveWindow(header_x, y + 8, std::max(80, W - kMargin - header_x), 26);
+    y += 40 + 20;
 
-    // Resize log column to match view width.
-    log_view_.SetColumnWidth(0, W - 2 * kMargin - 24);  // -24 for scrollbar
+    // 日志视图 — 占满剩余空间。
+    int log_h = H - y - kMargin;
+    if (log_h < 60) log_h = 60;
+    log_view_.MoveWindow(kMargin, y, std::max(200, W - 2 * kMargin), log_h);
+    log_view_.SetColumnWidth(0, std::max(180, W - 2 * kMargin - 24));
 
     // ---- Settings page ----
-    int settings_x = kMargin;
-    int settings_label_w = 110;
-    int settings_field_w = 260;
-    int gap_y = 42;
-    int sy = page_top + kMargin + 10;
-
-    settings_label_addr_.MoveWindow(settings_x, sy, settings_label_w, 24);
-    settings_edit_addr_.MoveWindow(settings_x + settings_label_w + 8, sy, settings_field_w, 24);
-    sy += gap_y;
-    settings_label_port_.MoveWindow(settings_x, sy, settings_label_w, 24);
-    settings_edit_port_.MoveWindow(settings_x + settings_label_w + 8, sy, settings_field_w, 24);
-    sy += gap_y;
-    settings_label_threshold_.MoveWindow(settings_x, sy, settings_label_w, 24);
-    settings_edit_threshold_.MoveWindow(settings_x + settings_label_w + 8, sy, settings_field_w, 24);
-    sy += gap_y;
-    settings_label_model_.MoveWindow(settings_x, sy, settings_label_w, 24);
-    settings_cb_model_.MoveWindow(settings_x + settings_label_w + 8, sy, settings_field_w, 28);
-    sy += gap_y + 4;
-    settings_save_btn_.MoveWindow(settings_x + settings_label_w + 8, sy, 120, 32);
+    int label_sw = 120, field_sw = 300, gap_y = 56;
+    int sy = page_top + 32;
+    auto settings_row = [&](Win32xx::CStatic& label, Win32xx::CWnd& field, int field_h) {
+        label.MoveWindow(kMargin, sy + 4, label_sw, 26);
+        field.MoveWindow(kMargin + label_sw + 12, sy, field_sw, field_h);
+        sy += gap_y;
+    };
+    settings_row(settings_label_addr_, settings_edit_addr_, 30);
+    settings_row(settings_label_port_, settings_edit_port_, 30);
+    settings_row(settings_label_threshold_, settings_edit_threshold_, 30);
+    settings_label_model_.MoveWindow(kMargin, sy + 4, label_sw, 26);
+    settings_cb_model_.MoveWindow(kMargin + label_sw + 12, sy, field_sw, 34);
+    sy += gap_y + 8;
+    settings_save_btn_.MoveWindow(kMargin + label_sw + 12, sy, 140, 40);
 
     // NOTE: combo contents are managed by SyncModelCombos(), not layout —
     // repopulating here used to reset the selection on every resize.
@@ -312,8 +337,10 @@ void CMainFrame::ApplyTabVisibility() {
     // Batch page.
     path_edit_.ShowWindow(show);
     browse_btn_.ShowWindow(show);
+    model_label_.ShowWindow(show);
     model_refresh_btn_.ShowWindow(show);
     model_cb_.ShowWindow(show);
+    log_label_.ShowWindow(show);
     log_level_cb_.ShowWindow(show);
     recursive_cb_.ShowWindow(show);
     force_cb_.ShowWindow(show);
@@ -345,10 +372,7 @@ void CMainFrame::ApplyTabVisibility() {
 // ---------------------------------------------------------------------------
 
 void CMainFrame::SetLamp(Lamp color) {
-    if (lamp_ != color) {
-        lamp_ = color;
-        if (lamp_brush_) { DeleteObject(lamp_brush_); lamp_brush_ = nullptr; }
-    }
+    lamp_ = color;
     ::InvalidateRect(lamp_static_.GetHwnd(), nullptr, TRUE);
 }
 
@@ -373,7 +397,8 @@ void CMainFrame::OnClose() {
 
 void CMainFrame::OnDestroy() {
     KillTimer(kModelRefreshTimerId);
-    if (lamp_brush_) { DeleteObject(lamp_brush_); lamp_brush_ = nullptr; }
+    if (font_)      { DeleteObject(font_); font_ = nullptr; }
+    if (font_bold_) { DeleteObject(font_bold_); font_bold_ = nullptr; }
     CWnd::OnDestroy();
     PostQuitMessage(0);
 }
@@ -454,33 +479,32 @@ LRESULT CMainFrame::OnNotify(WPARAM wparam, LPARAM lparam) {
 }
 
 // ---------------------------------------------------------------------------
-// OnMessageReflect — lamp WM_CTLCOLORSTATIC.
-// ---------------------------------------------------------------------------
-
-LRESULT CMainFrame::OnMessageReflect(UINT msg, WPARAM wparam, LPARAM lparam) {
-    if (msg == WM_CTLCOLORSTATIC &&
-        reinterpret_cast<HWND>(lparam) == lamp_static_.GetHwnd()) {
-        HDC hdc = reinterpret_cast<HDC>(wparam);
-        COLORREF color = RGB(230, 180, 20);  // default yellow
-        switch (lamp_) {
-        case Lamp::Red:    color = RGB(220, 60, 60); break;
-        case Lamp::Yellow: color = RGB(230, 180, 20); break;
-        case Lamp::Green:  color = RGB(60, 180, 80); break;
-        }
-        SetTextColor(hdc, color);
-        SetBkMode(hdc, TRANSPARENT);
-        if (!lamp_brush_) lamp_brush_ = CreateSolidBrush(color);
-        return reinterpret_cast<LRESULT>(lamp_brush_);
-    }
-    return CWnd::OnMessageReflect(msg, wparam, lparam);
-}
-
-// ---------------------------------------------------------------------------
 // WndProc.
 // ---------------------------------------------------------------------------
 
 LRESULT CMainFrame::WndProc(UINT msg, WPARAM wparam, LPARAM lparam) {
     try {
+        // 统一控件配色 — 灰底 + 深灰文字；状态灯单独着色。
+        // （Win32++ 会先把 WM_CTLCOLOR* 反射给子控件、CStatic 不处理才回落默认，
+        //  故在父窗口这里直接拦截，保证所有 STATIC/BUTTON 一次配齐。）
+        if (msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLORBTN) {
+            HDC hdc = reinterpret_cast<HDC>(wparam);
+            HWND ctl = reinterpret_cast<HWND>(lparam);
+            SetBkMode(hdc, TRANSPARENT);
+            SetBkColor(hdc, kBgColor);
+            if (ctl == lamp_static_.GetHwnd()) {
+                COLORREF lamp_color = RGB(230, 180, 20);
+                switch (lamp_) {
+                case Lamp::Red:    lamp_color = RGB(220, 76, 76); break;
+                case Lamp::Yellow: lamp_color = RGB(235, 180, 32); break;
+                case Lamp::Green:  lamp_color = RGB(46, 170, 100); break;
+                }
+                SetTextColor(hdc, lamp_color);
+            } else {
+                SetTextColor(hdc, kTextColor);
+            }
+            return reinterpret_cast<LRESULT>(UiBgBrush());
+        }
         if (msg == WM_TIMER && wparam == kModelRefreshTimerId) {
             HandleModelRefreshTimer();
             return 0;
@@ -697,6 +721,30 @@ void CMainFrame::HandleModelRefreshTimer() {
         }
     }
     if (changed) SyncModelCombos();
+}
+
+// ---------------------------------------------------------------------------
+// Fonts.
+// ---------------------------------------------------------------------------
+
+void CMainFrame::ApplyFonts() {
+    // 全部子控件统一切到 Segoe UI，立刻去掉 90 年代的 MS Shell Dlg 观感。
+    Win32xx::CWnd* normal[] = {
+        &tab_, &path_edit_, &browse_btn_, &model_label_, &model_refresh_btn_,
+        &model_cb_, &log_label_, &log_level_cb_, &recursive_cb_, &force_cb_,
+        &split_cb_, &hidden_cb_, &start_server_cb_, &stop_server_cb_,
+        &start_btn_, &stop_btn_, &progress_bar_, &log_view_,
+        &settings_label_addr_, &settings_edit_addr_, &settings_label_port_,
+        &settings_edit_port_, &settings_label_threshold_, &settings_edit_threshold_,
+        &settings_label_model_, &settings_cb_model_, &settings_save_btn_,
+    };
+    for (auto* c : normal) {
+        if (c->GetHwnd()) c->SendMessage(WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+    }
+    Win32xx::CWnd* bold[] = { &header_text_, &lamp_static_ };
+    for (auto* c : bold) {
+        if (c->GetHwnd()) c->SendMessage(WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
+    }
 }
 
 // ---------------------------------------------------------------------------

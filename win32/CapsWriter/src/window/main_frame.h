@@ -46,7 +46,6 @@ public:
     virtual BOOL OnCommand(WPARAM wparam, LPARAM lparam) override;
     virtual LRESULT OnNotify(WPARAM wparam, LPARAM lparam) override;
     virtual LRESULT OnSize(UINT msg, WPARAM wparam, LPARAM lparam) override;
-    virtual LRESULT OnMessageReflect(UINT msg, WPARAM wparam, LPARAM lparam) override;
     virtual LRESULT WndProc(UINT msg, WPARAM wparam, LPARAM lparam) override;
 
     // Window class registration + CREATESTRUCT customization.
@@ -62,6 +61,7 @@ private:
     void CreateSettingsPage();
     void DoLayout();
     void ApplyTabVisibility();  // Called on TCN_SELCHANGE + DoLayout.
+    void ApplyFonts();          // Segoe UI 统一应用到所有子控件。
 
     // Message handlers.
     LRESULT HandleTrayMessage(WPARAM wparam, LPARAM lparam);
@@ -77,14 +77,19 @@ private:
 
     // Lamp state.
     Lamp lamp_ = Lamp::Yellow;
-    HBRUSH lamp_brush_ = nullptr;  // One brush per lamp color, reused.
+
+    // 现代视觉 — Segoe UI 字体（OnCreate 创建，OnDestroy 释放）。
+    HFONT font_ = nullptr;        // 常规 10pt
+    HFONT font_bold_ = nullptr;   // 半粗体，用于状态标题和状态灯
 
     // ---- Native Win32++ controls (all owned by MainFrame) ----
     CPlainTab              tab_;
     Win32xx::CEdit         path_edit_;
     Win32xx::CButton       browse_btn_;
+    Win32xx::CStatic       model_label_;
     Win32xx::CButton       model_refresh_btn_;
     Win32xx::CComboBox     model_cb_;
+    Win32xx::CStatic       log_label_;
     Win32xx::CComboBox     log_level_cb_;
     Win32xx::CButton       recursive_cb_;
     Win32xx::CButton       force_cb_;
@@ -111,7 +116,7 @@ private:
     Win32xx::CButton       settings_save_btn_;
 
     // Row layout constants.
-    static constexpr int kMargin = 10;
+    static constexpr int kMargin = 24;  // 现代留白边距
 
     // Command IDs for buttons.
     static constexpr int IDC_BROWSE        = 1001;
