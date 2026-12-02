@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -65,7 +66,193 @@ class ModelSwitchTest(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == 'win32', 'requires Windows listener discovery')
 class WindowsModelSwitchTest(unittest.TestCase):
+    @staticmethod
+    def unused_endpoint():
+        with socket.socket() as reserve:
+            reserve.bind(('127.0.0.1', 0))
+            return reserve.getsockname()
+
+    def wait_for_marker(self, marker):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if marker.exists():
+                return
+            time.sleep(0.05)
+        self.fail(f'Child process did not reach {marker.name}')
+
+    @contextlib.contextmanager
+    def helper_process(self, root, endpoint, code):
+        command = (
+            "import sys\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(Path(batch.__file__).resolve().parent)!r})\n"
+            "import batch_transcribe as batch\n"
+            f"batch.ROOT = Path({str(root)!r})\n"
+            f"batch.server_endpoint = lambda: {endpoint!r}\n"
+            "batch.server_launch_command = lambda root: [sys._base_executable, str(root / 'start_server.py')]\n"
+            + code
+        )
+        with subprocess.Popen(
+            [sys.executable, '-u', '-X', 'utf8', '-c', command],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding='utf-8',
+            env=dict(os.environ, PYTHONIOENCODING='utf-8'),
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        ) as process:
+            try:
+                yield process
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+
+    def helper_output(self, process):
+        output, _ = process.communicate(timeout=25)
+        self.assertEqual(process.returncode, 0, output)
+        return output
+
+    @contextlib.contextmanager
+    def delayed_server(self, control, endpoint, *installs):
+        import pywintypes
+        import win32api
+        import win32con
+        import win32event
+
+        for install in installs:
+            (install / 'start_server.py').write_text(
+                "import os, socket, time\n"
+                "from pathlib import Path\n"
+                f"control = Path({str(control)!r})\n"
+                f"(control / ('starting-' + {install.name!r} + '-' + str(os.getpid()))).touch()\n"
+                "release = control / 'listen'\n"
+                "stop = control / 'stop'\n"
+                "deadline = time.monotonic() + 60\n"
+                "while not release.exists() and not stop.exists() and time.monotonic() < deadline:\n"
+                "    time.sleep(0.05)\n"
+                "if release.exists() and not stop.exists():\n"
+                "    with socket.socket() as listener:\n"
+                f"        listener.bind({endpoint!r})\n"
+                "        listener.listen()\n"
+                "        while not stop.exists() and time.monotonic() < deadline:\n"
+                "            time.sleep(0.05)\n",
+                encoding='utf-8',
+            )
+        try:
+            yield
+        finally:
+            with contextlib.ExitStack() as cleanup:
+                handles = []
+                for marker in control.glob('starting-*'):
+                    pid = int(marker.name.rsplit('-', 1)[1])
+                    try:
+                        handle = win32api.OpenProcess(win32con.SYNCHRONIZE, False, pid)
+                    except pywintypes.error as error:
+                        if error.winerror != 87:  # ERROR_INVALID_PARAMETER: process exited
+                            raise
+                        continue
+                    cleanup.callback(handle.Close)
+                    handles.append(handle)
+                (control / 'stop').touch()
+                for handle in handles:
+                    self.assertEqual(win32event.WaitForSingleObject(handle, 5000), win32event.WAIT_OBJECT_0)
+
+    def test_two_helpers_share_one_server_on_the_same_endpoint(self):
+        with tempfile.TemporaryDirectory(prefix='CapsWriter 并发 ') as temp:
+            root = Path(temp).resolve()
+            first_install = root / '安装一'
+            second_install = root / '安装二'
+            first_install.mkdir()
+            second_install.mkdir()
+            endpoint = self.unused_endpoint()
+            lock_busy = root / 'launch-lock-busy'
+
+            with self.delayed_server(root, endpoint, first_install, second_install):
+                run = (
+                    "process = batch.ensure_server(True, 25)\n"
+                    "print('reused' if process is None else 'launched')\n"
+                    "if process is not None:\n"
+                    "    process.close()\n"
+                )
+                # Confirm the second helper encounters the mutex while startup is
+                # still in progress. The probe leaves the real blocking wait intact.
+                observe = (
+                    "import win32event\n"
+                    "wait = win32event.WaitForSingleObject\n"
+                    "def observe_wait(handle, timeout):\n"
+                    "    win32event.WaitForSingleObject = wait\n"
+                    "    status = wait(handle, 0)\n"
+                    "    if status != win32event.WAIT_TIMEOUT:\n"
+                    "        return status\n"
+                    f"    Path({str(lock_busy)!r}).touch()\n"
+                    "    return wait(handle, timeout)\n"
+                    "win32event.WaitForSingleObject = observe_wait\n"
+                )
+                with self.helper_process(first_install, endpoint, run) as first:
+                    deadline = time.monotonic() + 15
+                    while not list(root.glob(f'starting-{first_install.name}-*')):
+                        if first.poll() is not None:
+                            self.fail(f'The first helper exited during startup:\n{self.helper_output(first)}')
+                        if time.monotonic() >= deadline:
+                            self.fail('The first helper did not start its server')
+                        time.sleep(0.05)
+                    with self.helper_process(second_install, endpoint, observe + run) as second:
+                        self.wait_for_marker(lock_busy)
+                        self.assertFalse(batch.server_is_up(*endpoint, timeout=0.2))
+                        self.assertIsNone(second.poll())
+                        (root / 'listen').touch()
+                        self.assertIn('launched', self.helper_output(first))
+                        self.assertIn('reused', self.helper_output(second))
+                    self.assertEqual(len(list(root.glob('starting-*'))), 1)
+                    self.assertTrue(batch.server_is_up(*endpoint))
+
+    def test_warmup_waits_for_manually_started_legacy_server(self):
+        with tempfile.TemporaryDirectory(prefix='CapsWriter 手动启动 ') as temp:
+            root = Path(temp).resolve()
+            endpoint = self.unused_endpoint()
+            config = root / 'config_server.py'
+            original = "model_type = 'sensevoice'\n"
+            config.write_text(original, encoding='utf-8')
+            observed = root / 'waiting-for-existing-server'
+
+            with self.delayed_server(root, endpoint, root), subprocess.Popen(
+                [sys._base_executable, '-u', str(root / 'start_server.py')],
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            ) as legacy:
+                try:
+                    self.wait_for_marker(root / f'starting-{root.name}-{legacy.pid}')
+                    code = (
+                        "import builtins\n"
+                        "def observe_wait(*values, **options):\n"
+                        "    if values and str(values[0]).startswith('正在等待后台服务端 '):\n"
+                        f"        Path({str(observed)!r}).touch()\n"
+                        "    builtins.print(*values, **options)\n"
+                        "batch.print = observe_wait\n"
+                        "print(batch.prepare_windows_server('fun_asr_nano', timeout=20))\n"
+                    )
+                    with self.helper_process(root, endpoint, code) as helper:
+                        self.wait_for_marker(observed)
+                        self.assertFalse(batch.server_is_up(*endpoint, timeout=0.2))
+                        self.assertIsNone(helper.poll())
+                        (root / 'listen').touch()
+                        output = self.helper_output(helper)
+                    self.assertIn(f'ready {endpoint[0]}:{endpoint[1]}', output.splitlines())
+                    self.assertNotIn('prepared-server ', output)
+                    self.assertEqual(config.read_text(encoding='utf-8'), original)
+                    self.assertEqual(len(list(root.glob('starting-*'))), 1)
+                    self.assertIsNone(legacy.poll())
+                finally:
+                    (root / 'stop').touch()
+                    try:
+                        legacy.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        legacy.kill()
+                        legacy.wait(timeout=5)
+
     def test_batch_leaves_server_running_until_owning_window_requests_stop(self):
+        import win32api
+        import win32con
+        import win32event
+
+        from core.tools.windows_server_job import terminate_server_job
+
         with tempfile.TemporaryDirectory(prefix='CapsWriter 批量 ') as temp:
             root = Path(temp)
             with socket.socket() as reserve:
@@ -84,9 +271,11 @@ class WindowsModelSwitchTest(unittest.TestCase):
             server_processes = []
             launch_server = batch.launch_server
 
-            def capture_server(command, log_handle):
-                process = launch_server(command, log_handle)
-                server_processes.append(process)
+            def capture_server(command, log_handle, port):
+                process = launch_server(command, log_handle, port)
+                handle = win32api.OpenProcess(win32con.SYNCHRONIZE | win32con.PROCESS_QUERY_LIMITED_INFORMATION,
+                                              False, process.pid)
+                server_processes.append(handle)
                 return process
 
             def run(*options):
@@ -95,7 +284,7 @@ class WindowsModelSwitchTest(unittest.TestCase):
                 ])
                 with contextlib.redirect_stdout(io.StringIO()) as output:
                     report = asyncio.run(batch.run_batch(args))
-                self.assertEqual(report.ok, [str(media)])
+                self.assertEqual(report.ok, [str(media.resolve())])
                 return output.getvalue()
 
             try:
@@ -119,15 +308,19 @@ class WindowsModelSwitchTest(unittest.TestCase):
 
                     self.assertIn('服务端已停止', run('--stop-server', '--prepared-server', identity[1]))
                     self.assertFalse(batch.server_is_up(*endpoint))
+                    self.assertEqual(win32event.WaitForSingleObject(server_processes[0], 5000), win32event.WAIT_OBJECT_0)
 
                     self.assertIn('服务端已停止', run('--stop-server'))
                     self.assertFalse(batch.server_is_up(*endpoint))
                     self.assertEqual(len(server_processes), 2)
             finally:
-                for process in server_processes:
-                    if process.poll() is None:
-                        process.kill()
-                    process.wait(timeout=5)
+                for handle in server_processes:
+                    try:
+                        if win32event.WaitForSingleObject(handle, 0) == win32event.WAIT_TIMEOUT:
+                            terminate_server_job(endpoint[1], handle)
+                            self.assertEqual(win32event.WaitForSingleObject(handle, 5000), win32event.WAIT_OBJECT_0)
+                    finally:
+                        handle.Close()
 
     def test_warmup_skips_while_other_batch_holds_same_installation(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -187,7 +380,7 @@ class WindowsModelSwitchTest(unittest.TestCase):
                 try:
                     with contextlib.redirect_stdout(io.StringIO()) as output:
                         self.assertEqual(batch.prepare_windows_server('fun_asr_nano', timeout=5), f'ready {host}:{port}')
-                        self.assertTrue(batch.prepare_windows_server('sensevoice', timeout=5).startswith('skipped '))
+                        self.assertEqual(batch.prepare_windows_server('sensevoice', timeout=5), f'ready {host}:{port}')
                     self.assertNotIn('prepared-server ', output.getvalue())
                     self.assertIn("model_type = 'fun_asr_nano'", (root / 'config_server.py').read_text(encoding='utf-8'))
                     batch.stop_prepared_windows_server(f'{identity[1]}:{int(identity[2]) - 1}')
