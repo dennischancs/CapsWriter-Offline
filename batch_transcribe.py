@@ -39,6 +39,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from datetime import datetime
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -71,6 +72,7 @@ def server_launch_command(root: Path, frozen=None) -> list[str]:
 
 
 ROOT = install_root()
+GUI_FFMPEG: Path | None = None
 
 VIDEO_EXTENSIONS = {
     '.mp4', '.wmv', '.avi', '.swf', '.f4v', '.amr', '.ts', '.m4v',
@@ -328,6 +330,10 @@ def plan_segments(duration: float, segment_seconds: float) -> list[tuple[float, 
 
 
 def probe_duration(path: Path) -> float:
+    if GUI_FFMPEG is not None:
+        from core.tools.ffmpeg_duration import ffmpeg_duration
+
+        return ffmpeg_duration(GUI_FFMPEG, path)
     if shutil.which('ffprobe') is None:
         return 0.0
     try:
@@ -655,6 +661,147 @@ def windows_model_runtime(root):
     return (Path(root) / 'core' / 'server' / 'engines' / 'windows_models.py').is_file()
 
 
+def bundled_windows_server_overlay():
+    bundle = getattr(sys, '_MEIPASS', None)
+    if bundle:
+        overlay = Path(bundle) / 'server_overlay'
+        if windows_model_runtime(overlay):
+            return overlay
+    return None
+
+
+def windows_server_cache(root):
+    base = os.environ.get('LOCALAPPDATA')
+    if not base:
+        raise RuntimeError('找不到本地应用数据目录，无法准备模型切换所需的服务端。')
+    identity = sha256(str(Path(root).resolve()).casefold().encode('utf-8')).hexdigest()[:24]
+    return Path(base) / 'CapsWriter' / 'server' / identity
+
+
+_WINDOWS_SERVER_OVERLAY_FILES = (
+    'core/server/engines/factory.py', 'core/server/engines/windows_models.py',
+    'core/server/worker/check_model.py', 'core/server/worker/model_loader.py',
+    'core/server/worker/process_manager.py',
+)
+
+
+def prepare_windows_server_cache(root, overlay):
+    """Prepare a service with access to the installed engine and model files."""
+    from _winapi import CreateJunction
+
+    root = Path(root).resolve()
+    cache = windows_server_cache(root)
+    executable = root / 'start_server.exe'
+    if not executable.is_file() or not (root / 'internal').is_dir():
+        raise RuntimeError('需要正式 Windows 服务端及 internal 目录才能切换模型。')
+    digest = sha256()
+    for source in (executable, *(overlay / name for name in _WINDOWS_SERVER_OVERLAY_FILES)):
+        digest.update(source.read_bytes())
+    runtime = cache / digest.hexdigest()[:24]
+    ready = runtime / 'start_server.exe'
+    if not ready.is_file():
+        cache.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix='prepare-', dir=cache))
+        try:
+            core = root / 'core'
+
+            def copy_source(src, dst):
+                # Copies of editable Python modules keep service files independent.
+                if Path(src).suffix.lower() in ('.dll', '.pyd'):
+                    try:
+                        os.link(src, dst)
+                        return dst
+                    except OSError:
+                        pass
+                return shutil.copy2(src, dst)
+
+            shutil.copytree(core, stage / 'core', copy_function=copy_source,
+                            ignore=shutil.ignore_patterns('__pycache__'))
+            for name in _WINDOWS_SERVER_OVERLAY_FILES:
+                shutil.copyfile(overlay / name, stage / name)
+            for name in ('assets', 'internal', 'models', 'LLM'):
+                item = root / name
+                if item.is_dir():
+                    CreateJunction(str(item.resolve()), str(stage / name))
+            shutil.copy2(executable, stage / executable.name)
+            stage.rename(runtime)
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
+
+    for name in ('config_client.py', 'config_server.py', 'hot.txt', 'hot-rule.txt', 'hot-server.txt'):
+        source = root / name
+        target = runtime / name
+        if source.is_file():
+            data = source.read_bytes()
+            if not target.is_file() or target.read_bytes() != data:
+                temporary = target.with_suffix('.pending')
+                temporary.write_bytes(data)
+                temporary.replace(target)
+                for compiled in (runtime / '__pycache__').glob(target.stem + '.*.pyc'):
+                    compiled.unlink(missing_ok=True)
+        elif target.is_file():
+            target.unlink()
+    return runtime
+
+
+def private_windows_server_directory(entry, root):
+    """Recognize a cached service image belonging to this installation."""
+    if not os.environ.get('LOCALAPPDATA'):
+        return None
+    directory = Path(entry).parent
+    if (re.fullmatch('[0-9a-f]{24}', directory.name)
+            and directory.parent == windows_server_cache(root).resolve()):
+        return directory
+    return None
+
+
+def windows_gui_server_model(model):
+    """Choose the backend for a GUI startup without saving a temporary choice."""
+    if not model:
+        return None, None
+    if windows_model_runtime(ROOT):
+        return model, None
+    overlay = bundled_windows_server_overlay()
+    if not overlay:
+        return None, None
+    text = (ROOT / 'config_server.py').read_text(encoding='utf-8')
+    engine, _, preference = model.partition(':')
+    resolve_qwen = engine == 'qwen_asr' and preference in ('', 'auto')
+    check_flat = engine in ('sensevoice', 'fun_asr_nano') and model == _stock_windows_model(text)
+    if resolve_qwen or check_flat:
+        import runpy
+
+        from config_server import ModelPaths
+
+        resolver = runpy.run_path(str(overlay / 'core/server/engines/windows_models.py'))
+    if resolve_qwen:
+        from config_server import Qwen3ASRGGUFArgs
+
+        variant, _ = resolver['qwen_model_files'](ROOT, ModelPaths, Qwen3ASRGGUFArgs, 'auto')
+        model = f'qwen_asr:{variant}'
+    if check_flat:
+        if engine == 'sensevoice':
+            directory = ModelPaths.sensevoice_dir
+            files = (ModelPaths.sensevoice_encoder, ModelPaths.sensevoice_decoder, ModelPaths.sensevoice_tokenizer)
+        else:
+            directory = ModelPaths.fun_asr_nano_gguf_dir
+            files = (ModelPaths.fun_asr_nano_gguf_encoder_adaptor, ModelPaths.fun_asr_nano_gguf_ctc,
+                     ModelPaths.fun_asr_nano_gguf_llm_decode, ModelPaths.fun_asr_nano_gguf_token)
+        prefix = types.SimpleNamespace(model_dir=ROOT / Path(ModelPaths.model_dir))
+        expected = tuple(ROOT / Path(file) for file in files)
+        if tuple(resolver['flat_model_files'](engine, expected, ROOT / Path(directory), prefix)) != expected:
+            return model, overlay
+    if model == _stock_windows_model(text):
+        return None, None
+    return model, overlay
+
+
+def _stock_windows_model(config_text):
+    engine = read_model_type(config_text)
+    return 'qwen_asr:legacy' if engine == 'qwen_asr' else engine
+
+
 def read_windows_qwen_variant(text):
     match = _WINDOWS_QWEN_SETTING.search(text)
     return match['value'].lower() if match else 'auto'
@@ -774,6 +921,8 @@ def windows_install_server(process, root):
         return False
     executable = Path(executable).resolve()
     if executable == (root / 'start_server.exe').resolve():
+        return True
+    if executable.name.lower() == 'start_server.exe' and private_windows_server_directory(executable, root):
         return True
     if not executable.stem.lower().startswith('python'):
         return False
@@ -921,7 +1070,7 @@ def _windows_capswriter_server(process, endpoint=None):
         return False
     try:
         if windows_install_server(process, ROOT):
-            root = ROOT
+            root = private_windows_server_directory(Path(process['Exe']).resolve(), ROOT) or ROOT
             own = True
         else:
             entry = _windows_server_entry(process)
@@ -1054,14 +1203,15 @@ def restart_server_for_model(start: bool):
     restart_running_server(stop_legacy_workers=True)
 
 
-def launch_server(command, log_handle, port=None, model_override=None):
-    options = {'cwd': str(ROOT), 'stdout': log_handle, 'stderr': subprocess.STDOUT}
+def launch_server(command, log_handle, port=None, model_override=None, server_root=None):
+    root = ROOT if server_root is None else server_root
+    options = {'cwd': str(root), 'stdout': log_handle, 'stderr': subprocess.STDOUT}
     if os.name != 'nt':
         return subprocess.Popen(command, start_new_session=True, **options)
     from capswriter_windows_server_job import launch_server_job
     env = {**os.environ, _WINDOWS_MODEL_OVERRIDE: model_override} if model_override else None
     if not getattr(sys, 'frozen', False):
-        return launch_server_job(command, log_handle, ROOT, port, env=env)
+        return launch_server_job(command, log_handle, root, port, env=env)
 
     # This is a separate PyInstaller application that can outlive this batch.
     # Don't make it use our onefile extraction directory to resolve its DLLs.
@@ -1076,7 +1226,7 @@ def launch_server(command, log_handle, port=None, model_override=None):
             del env[key]
     set_dll_directory(None)
     try:
-        return launch_server_job(command, log_handle, ROOT, port, env=env)
+        return launch_server_job(command, log_handle, root, port, env=env)
     finally:
         set_dll_directory(sys._MEIPASS)
 
@@ -1097,7 +1247,8 @@ def _wait_for_windows_server_startup(host, port, deadline):
         time.sleep(0.35)
 
 
-def ensure_server(start: bool, timeout: float, before_launch=None, select_running=None, model_override=None):
+def ensure_server(start: bool, timeout: float, before_launch=None, select_running=None, model_override=None,
+                  server_overlay=None):
     """连接或等待已有服务。只在确实需要启动时返回新建的进程。"""
     host, port = server_endpoint()
     deadline = time.monotonic() + timeout
@@ -1107,7 +1258,8 @@ def ensure_server(start: bool, timeout: float, before_launch=None, select_runnin
                 _wait_for_windows_server_startup(host, port, deadline)
             if select_running is not None and server_is_up(host, port, timeout=0.4):
                 select_running(port)
-            return _ensure_server_at(host, port, start, deadline, timeout, before_launch, model_override)
+            return _ensure_server_at(host, port, start, deadline, timeout, before_launch, model_override,
+                                     server_overlay)
     if os.name == 'nt':
         if not server_is_up(host, port, timeout=0.4):
             raise RuntimeError(f'服务端 {host}:{port} 没开。请在远程主机启动服务端。')
@@ -1116,7 +1268,7 @@ def ensure_server(start: bool, timeout: float, before_launch=None, select_runnin
     return _ensure_server_at(host, port, start, deadline, timeout, before_launch, model_override)
 
 
-def _ensure_server_at(host, port, start, deadline, timeout, before_launch, model_override):
+def _ensure_server_at(host, port, start, deadline, timeout, before_launch, model_override, server_overlay=None):
     if server_is_up(host, port):
         print(f'服务端已在 {host}:{port}')
         return None
@@ -1125,15 +1277,21 @@ def _ensure_server_at(host, port, start, deadline, timeout, before_launch, model
     if time.monotonic() >= deadline:
         raise RuntimeError(f'等待服务端 {host}:{port} 启动超时')
 
-    command = server_launch_command(ROOT)
+    server_root = prepare_windows_server_cache(ROOT, server_overlay) if server_overlay else ROOT
+    command = server_launch_command(server_root)
     log_dir = ROOT / 'logs'
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / 'batch_server.log'
     if before_launch is not None:
         before_launch()
+    if server_overlay:
+        loaded_model_path(server_root).unlink(missing_ok=True)
     print(f'正在启动服务端，日志: {log_path}')
     with log_path.open('ab') as log_handle:
-        process = launch_server(command, log_handle, port, model_override)
+        if server_overlay:
+            process = launch_server(command, log_handle, port, model_override, server_root)
+        else:
+            process = launch_server(command, log_handle, port, model_override)
     ready = False
     try:
         while time.monotonic() < deadline:
@@ -1147,7 +1305,14 @@ def _ensure_server_at(host, port, start, deadline, timeout, before_launch, model
                 print(f'服务端已就绪 {host}:{port} (pid {process.pid})')
                 try:
                     config_text = (ROOT / 'config_server.py').read_text(encoding='utf-8')
-                    record_loaded_model(process, config_text, loaded_model_path())
+                    if server_overlay:
+                        actual = read_loaded_model(loaded_model_path(server_root))
+                        if actual:
+                            loaded_model_path().write_text(actual + '\n', encoding='utf-8')
+                        else:
+                            loaded_model_path().unlink(missing_ok=True)
+                    else:
+                        record_loaded_model(process, config_text, loaded_model_path())
                 except OSError:
                     pass
                 return process
@@ -1205,13 +1370,17 @@ def prepare_windows_server(model, timeout=SERVER_WAIT_SECONDS):
         return f'skipped {exc}'
     try:
         model = windows_model_id(model)
-        model_override = model if model and windows_model_runtime(ROOT) else None
+        model_override, overlay = windows_gui_server_model(model)
 
         def choose_model():
             if model:
-                apply_windows_model_choice(model, persist=model_override is None)
+                if not model_override and not bundled_windows_server_overlay():
+                    apply_windows_model_choice(model)
+                else:
+                    print(f'模型: {windows_model_label(model_override or model)}')
 
-        process = ensure_server(True, timeout, before_launch=choose_model, model_override=model_override)
+        process = ensure_server(True, timeout, before_launch=choose_model, model_override=model_override,
+                                server_overlay=overlay)
         listeners = windows_listener_processes(port)
         if process is not None:
             try:
@@ -1262,6 +1431,18 @@ def select_windows_server_model(model, port, start, gui):
         model_is_recorded = started is not None and recorded.stat().st_mtime >= started
     except OSError:
         model_is_recorded = False
+    configured = config_path.read_text(encoding='utf-8')
+    if gui and not windows_model_runtime(ROOT) and bundled_windows_server_overlay():
+        requested, _ = windows_gui_server_model(model)
+        requested = requested or _stock_windows_model(configured)
+        cached = any(private_windows_server_directory(Path(row['Exe']).resolve(), ROOT) for row in listeners)
+        actual = read_loaded_model(recorded) if model_is_recorded else None
+        if not actual and not cached:
+            actual = _stock_windows_model(configured)
+        if requested != actual or config_is_newer_than_server(config_path, started):
+            print(f'正在重启服务端以加载 {windows_model_label(requested)}。')
+            restart_server_for_model(start)
+        return
     apply_windows_model_choice(
         model,
         restart=lambda: restart_server_for_model(start),
@@ -1445,7 +1626,8 @@ class TranscribeSession:
 
     async def one(self, media: Path, timeout: float) -> None:
         self.open()
-        transcriber = self.FileTranscriber(self.app, media)
+        options = {'ffmpeg': GUI_FFMPEG} if GUI_FFMPEG is not None else {}
+        transcriber = self.FileTranscriber(self.app, media, **options)
         try:
             await asyncio.wait_for(self._run(transcriber), timeout=timeout)
         except asyncio.TimeoutError as exc:
@@ -1472,12 +1654,13 @@ class TranscribeSession:
 
 
 def split_audio(media: Path, directory: Path, segment_seconds: float) -> list[Path]:
-    if shutil.which('ffmpeg') is None:
+    ffmpeg = batch_ffmpeg()
+    if ffmpeg is None:
         raise RuntimeError('未找到 ffmpeg，无法切段')
     pattern = str(directory / 'part%04d.wav')
     result = subprocess.run(
         [
-            'ffmpeg', '-hide_banner', '-y', '-i', str(media),
+            ffmpeg, '-hide_banner', '-y', '-i', str(media),
             '-vn', '-af', 'aresample=async=1:first_pts=0',
             '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le',
             '-f', 'segment', '-segment_time', str(segment_seconds),
@@ -1492,6 +1675,14 @@ def split_audio(media: Path, directory: Path, segment_seconds: float) -> list[Pa
         tail = '\n'.join(result.stderr.splitlines()[-15:])
         raise RuntimeError(f'ffmpeg 切段失败\n{tail}')
     return parts
+
+
+def batch_ffmpeg() -> str | None:
+    if GUI_FFMPEG is None:
+        return 'ffmpeg' if shutil.which('ffmpeg') else None
+    if not GUI_FFMPEG.is_file():
+        raise RuntimeError(f'找不到 {GUI_FFMPEG}。请将 FFmpeg.exe 放在 CapsWriter 安装目录中。')
+    return str(GUI_FFMPEG)
 
 
 def publish_merged(media: Path, srt_text: str, txt_text: str, payload: dict) -> None:
@@ -1659,7 +1850,7 @@ async def run_batch(args: argparse.Namespace, stop: StopFlag | None = None) -> R
     flag_error = output_flags_error()
     if flag_error:
         raise RuntimeError(flag_error)
-    if shutil.which('ffmpeg') is None:
+    if batch_ffmpeg() is None:
         raise RuntimeError('未找到 ffmpeg。文件转录要用它抽出 16kHz 单声道音频')
 
     chosen = getattr(args, 'model', None)
@@ -1667,14 +1858,20 @@ async def run_batch(args: argparse.Namespace, stop: StopFlag | None = None) -> R
     start = not args.no_start_server
     if chosen and os.name == 'nt':
         chosen = windows_model_id(chosen)
-        model_override = chosen if notify_server and windows_model_runtime(ROOT) else None
+        model_override, overlay = windows_gui_server_model(chosen) if notify_server else (None, None)
         select_running = None
         if not getattr(args, 'use_running_model', False):
             select_running = lambda port: select_windows_server_model(chosen, port, start, notify_server)
+        def choose_model():
+            if notify_server and (model_override or bundled_windows_server_overlay()):
+                print(f'模型: {windows_model_label(model_override or chosen)}')
+            else:
+                apply_windows_model_choice(chosen)
+
         server = ensure_server(
             start, args.server_timeout,
-            before_launch=lambda: apply_windows_model_choice(chosen, persist=model_override is None),
-            select_running=select_running, model_override=model_override,
+            before_launch=choose_model,
+            select_running=select_running, model_override=model_override, server_overlay=overlay,
         )
     elif chosen:
         host, port = server_endpoint()
@@ -1799,14 +1996,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    global ROOT
+    global ROOT, GUI_FFMPEG
     incoming = list(sys.argv[1:] if argv is None else argv)
     if incoming[:1] == ['--install-root']:
         if len(incoming) < 2 or not Path(incoming[1]).is_dir():
             print('--install-root 需要有效的安装目录', file=sys.stderr)
             return 2
         ROOT = Path(incoming[1]).resolve()
-        sys.path.insert(0, str(ROOT))
+        if getattr(sys, 'frozen', False):
+            # Read the installed configuration while keeping the bundled headless client.
+            sys.path.append(str(ROOT))
+            if os.name == 'nt':
+                GUI_FFMPEG = ROOT / 'FFmpeg.exe'
+        else:
+            sys.path.insert(0, str(ROOT))
         del incoming[:2]
     if incoming[:1] == ['--prepare']:
         prepare_parser = argparse.ArgumentParser(prog=f'{Path(sys.argv[0]).name} --prepare')

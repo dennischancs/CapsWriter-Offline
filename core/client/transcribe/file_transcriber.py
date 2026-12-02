@@ -65,7 +65,7 @@ class FileTranscriber:
     4. 调用 ResultHandler 处理结果
     """
     
-    def __init__(self, app: CapsWriterClient, file: Path, ws=None):
+    def __init__(self, app: CapsWriterClient, file: Path, ws=None, *, ffmpeg: Path | None = None):
         """
         初始化文件转录器
         
@@ -78,6 +78,7 @@ class FileTranscriber:
         self.task_id: Optional[str] = None
         self._audio_duration: float = 0.0
         self.send_error: str = ''
+        self._ffmpeg = ffmpeg
         self._ws_override = ws
         self._progress = ProgressGate()
 
@@ -99,7 +100,7 @@ class FileTranscriber:
             return False
 
         # 检查媒体工具环境 (FFmpeg)
-        if not MediaTool.check_environment():
+        if not MediaTool.check_environment(self._ffmpeg):
             return False
 
         # 检查服务端连接
@@ -118,14 +119,14 @@ class FileTranscriber:
         console.print(f'    处理文件：{self.file}')
         
         # 1. 预先获取时长
-        self._audio_duration = await MediaTool.get_audio_duration(self.file)
+        self._audio_duration = await MediaTool.get_audio_duration(self.file, self._ffmpeg)
         if self._audio_duration > 0:
             console.print(f'    音频长度：{self._audio_duration:.2f}s')
         
         logger.info(f"开始转录文件: {self.file}, 任务ID: {self.task_id}")
         
         # 2. 启动 FFmpeg 进程
-        ffmpeg_cmd = MediaTool.build_ffmpeg_cmd(self.file)
+        ffmpeg_cmd = MediaTool.build_ffmpeg_cmd(self.file, self._ffmpeg)
         progress = 0.0
         self._ffmpeg_proc = None
         stderr_task = None

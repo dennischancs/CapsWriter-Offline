@@ -3,17 +3,20 @@ import asyncio
 import shutil
 import subprocess
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
 from core.client.state import console
+from core.tools.ffmpeg_duration import ffmpeg_duration
 from . import logger
 
 class MediaTool:
     """媒体工具类：负责 FFmpeg 相关操作"""
 
     @staticmethod
-    def check_environment() -> bool:
+    def check_environment(ffmpeg: Path | None = None) -> bool:
         """检查 FFmpeg 和 ffprobe 环境"""
+        if ffmpeg is not None:
+            return ffmpeg.is_file()
         ffmpeg_path = shutil.which('ffmpeg')
         ffprobe_path = shutil.which('ffprobe')
         
@@ -36,8 +39,10 @@ class MediaTool:
         return True
 
     @staticmethod
-    async def get_audio_duration(file: Path) -> float:
+    async def get_audio_duration(file: Path, ffmpeg: Path | None = None) -> float:
         """获取音视频文件时长"""
+        if ffmpeg is not None:
+            return await asyncio.to_thread(ffmpeg_duration, ffmpeg, file)
         cmd = [
             "ffprobe", "-v", "error", "-show_entries", "format=duration",
             "-of", "default=noprint_wrappers=1:nokey=1", str(file)
@@ -65,9 +70,9 @@ class MediaTool:
         return message
 
     @staticmethod
-    def build_ffmpeg_cmd(file: Path) -> List[str]:
+    def build_ffmpeg_cmd(file: Path, ffmpeg: Path | None = None) -> List[str]:
         """构建提取音频的 FFmpeg 命令"""
         return [
-            "ffmpeg", "-i", str(file),
+            str(ffmpeg) if ffmpeg is not None else "ffmpeg", "-i", str(file),
             "-f", "f32le", "-ac", "1", "-ar", "16000", "-"
         ]

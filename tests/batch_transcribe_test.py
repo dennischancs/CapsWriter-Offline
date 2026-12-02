@@ -88,6 +88,37 @@ class ModelSwitchTest(unittest.TestCase):
                     self.assertEqual(restart.call_count, int(should_restart))
                     self.assertEqual(config.read_text(encoding='utf-8'), original)
 
+    def test_embedded_runtime_keeps_stock_config_for_plain_and_flat_models(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / 'config_server.py'
+            content = b"model_type = 'sensevoice'\n"
+            config.write_bytes(content)
+            models = Path('models')
+            sensevoice = models / 'SenseVoice-Small' / 'Sensevoice-Small-ONNX'
+            names = ('encoder.onnx', 'decoder.onnx', 'tokenizer.model')
+            paths = SimpleNamespace(model_dir=models, sensevoice_dir=sensevoice, **dict(zip(
+                ('sensevoice_encoder', 'sensevoice_decoder', 'sensevoice_tokenizer'),
+                (sensevoice / name for name in names),
+            )))
+            overlay = Path(batch.__file__).resolve().parent
+            with (
+                patch.object(batch, 'ROOT', root),
+                patch.object(batch, 'bundled_windows_server_overlay', return_value=overlay),
+                patch.dict(sys.modules, {'config_server': SimpleNamespace(ModelPaths=paths)}),
+            ):
+                (root / sensevoice).mkdir(parents=True)
+                for name in names:
+                    (root / sensevoice / name).write_bytes(b'model data')
+                self.assertEqual(batch.windows_gui_server_model('sensevoice'), (None, None))
+                for name in names:
+                    (root / sensevoice / name).rename(root / sensevoice.parent / name)
+                self.assertEqual(batch.windows_gui_server_model('sensevoice'), ('sensevoice', overlay))
+                self.assertEqual(batch.windows_gui_server_model('qwen_asr:1.7b-6bit'), ('qwen_asr:1.7b-6bit', overlay))
+                self.assertEqual(config.read_bytes(), content)
+
     @unittest.skipUnless(sys.platform == 'win32', 'requires Windows model stamping')
     def test_windows_helper_preserves_actual_variant_written_by_updated_server(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -690,6 +721,17 @@ class WindowsModelSwitchTest(unittest.TestCase):
 
 
 class BatchPathTest(unittest.TestCase):
+    def test_gui_uses_only_the_installation_ffmpeg(self):
+        with tempfile.TemporaryDirectory(prefix='CapsWriter 音频 ') as temp:
+            root = Path(temp)
+            ffmpeg = root / 'FFmpeg.exe'
+            with patch.object(batch, 'GUI_FFMPEG', ffmpeg), patch.object(batch.shutil, 'which') as which:
+                with self.assertRaisesRegex(RuntimeError, '请将 FFmpeg.exe 放在 CapsWriter 安装目录'):
+                    batch.batch_ffmpeg()
+                ffmpeg.touch()
+                self.assertEqual(batch.batch_ffmpeg(), str(ffmpeg))
+                which.assert_not_called()
+
     def test_cli_lists_unicode_media_in_folder(self):
         with tempfile.TemporaryDirectory(prefix='CapsWriter 音频 ') as temp:
             root = Path(temp)
