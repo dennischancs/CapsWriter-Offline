@@ -1,12 +1,32 @@
 #include "process/process_manager.h"
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <tlhelp32.h>
 #include <algorithm>
 #include <unordered_map>
 #include <cwctype>
+#include <chrono>
 
 namespace {
+
+// Windows treats backslashes immediately before a quote as escape characters.
+// Double trailing backslashes so a path such as D:\ keeps its closing quote.
+void append_quoted_arg(std::wstring& command, std::wstring_view argument) {
+    command.push_back(L'"');
+    size_t backslashes = 0;
+    for (const wchar_t ch : argument) {
+        if (ch == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        command.append(ch == L'"' ? 2 * backslashes + 1 : backslashes, L'\\');
+        command.push_back(ch);
+        backslashes = 0;
+    }
+    command.append(2 * backslashes, L'\\');
+    command.push_back(L'"');
+}
 
 // Recursively collect all descendant PIDs of `root_pid` via CreateToolhelp32Snapshot.
 // Returns pids whose parent chain eventually leads back to root_pid.
@@ -81,6 +101,7 @@ ProcessManager::ProcessManager() = default;
 
 ProcessManager::~ProcessManager() {
     if (running_.load()) Stop(3000);
+    if (wait_thread_.joinable()) wait_thread_.join();
     CloseAll();
 }
 
@@ -93,6 +114,9 @@ void ProcessManager::CloseAll() {
 
 bool ProcessManager::Start(const ProcessConfig& cfg, OutputCb on_line, ExitCb on_exit) {
     if (running_.load()) return false;
+    if (wait_thread_.joinable()) wait_thread_.join();
+    CloseAll();
+    process_ended_.store(false);
 
     on_line_ = std::move(on_line);
     on_exit_ = std::move(on_exit);
@@ -110,9 +134,11 @@ bool ProcessManager::Start(const ProcessConfig& cfg, OutputCb on_line, ExitCb on
     SetHandleInformation(read_side, HANDLE_FLAG_INHERIT, 0);
 
     // ---- Build command line: "<exe> arg1 arg2 ..."
-    std::wstring cmd = cfg.exe;
-    for (auto& a : cfg.args) {
-        cmd += L" \"" + a + L"\"";
+    std::wstring cmd;
+    append_quoted_arg(cmd, cfg.exe);
+    for (const auto& arg : cfg.args) {
+        cmd.push_back(L' ');
+        append_quoted_arg(cmd, arg);
     }
 
     STARTUPINFOW si = {};
@@ -128,7 +154,7 @@ bool ProcessManager::Start(const ProcessConfig& cfg, OutputCb on_line, ExitCb on
         nullptr, cmd.data(),
         nullptr, nullptr,
         TRUE,  // inherit handles → critical for pipe write side
-        CREATE_NO_WINDOW,  // no console window — we show logs in D2D window
+        CREATE_NO_WINDOW,  // Results are displayed in the GUI.
         nullptr,
         cfg.working_dir.empty() ? nullptr : cfg.working_dir.c_str(),
         &si, &pi
@@ -164,9 +190,16 @@ void ProcessManager::PipeReaderThread() {
     std::string pending;
 
     while (true) {
+        DWORD available = 0;
+        if (!PeekNamedPipe(h_pipe_read_, nullptr, 0, nullptr, &available, nullptr)) break;
+        if (available == 0) {
+            if (process_ended_.load()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            continue;
+        }
         DWORD bytes_read = 0;
         BOOL ok = ReadFile(h_pipe_read_, buf.data(),
-                           static_cast<DWORD>(buf.size()), &bytes_read, nullptr);
+                           std::min(available, static_cast<DWORD>(buf.size())), &bytes_read, nullptr);
         if (!ok || bytes_read == 0) break;
 
         pending.append(buf.data(), bytes_read);
@@ -180,8 +213,6 @@ void ProcessManager::PipeReaderThread() {
             // Drop trailing '\r' if present.
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (!line.empty() && on_line_) {
-                // Post back to UI — here we just call directly (the Swift
-                // version uses Combine). In D2D Phase 1 we'll PostMessage.
                 on_line_(std::move(line));
             }
             pos = nl + 1;
@@ -200,7 +231,8 @@ void ProcessManager::WaitThread() {
     DWORD exit_code = 0;
     GetExitCodeProcess(h_process_, &exit_code);
 
-    // Wait for pipe reader to finish draining.
+    // A long-lived child can still hold the write end after the main child exits.
+    process_ended_.store(true);
     if (pipe_thread_.joinable()) pipe_thread_.join();
 
     running_.store(false);
@@ -210,40 +242,17 @@ void ProcessManager::WaitThread() {
 bool ProcessManager::Stop(int timeout_ms) {
     if (!h_process_ || !running_.load()) return true;
 
-    // Swift BatchModel.stop() flow translated to Windows:
-    //   1. GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT) — graceful signal.
-    //      Note: our child is CREATE_NO_WINDOW (detached console), so
-    //      this only works if Python's parent-process signal forwarding
-    //      chain delivers it. We try anyway.
-    //   2. Wait up to `timeout_ms` for natural exit.
-    //   3. Timeout → CreateToolhelp32Snapshot traverse descendants,
-    //      filter out start_server.exe, TerminateProcess the rest.
-    //      Finally TerminateProcess root too.
-    GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid_);
-
-    if (pipe_thread_.joinable()) pipe_thread_.join();
-
-    // Poll WaitForSingleObject up to `timeout_ms`.
-    DWORD waited = WaitForSingleObject(h_process_, timeout_ms);
-    if (waited == WAIT_OBJECT_0) return true;
-
-    // Timeout → force-kill the whole process tree except start_server.
-    auto descendants = collect_descendant_pids(static_cast<DWORD>(pid_));
-    for (DWORD child_pid : descendants) {
-        terminate_pid(child_pid, 1);
-    }
-    TerminateProcess(h_process_, 1);
-    return false;
+    Kill();
+    return WaitForSingleObject(h_process_, timeout_ms) == WAIT_OBJECT_0;
 }
 
 void ProcessManager::Kill() {
-    if (h_process_) TerminateProcess(h_process_, 1);
-    // Also kill descendants immediately — best effort.
+    if (!h_process_ || WaitForSingleObject(h_process_, 0) == WAIT_OBJECT_0) return;
     auto descendants = collect_descendant_pids(static_cast<DWORD>(pid_));
+    TerminateProcess(h_process_, 1);
     for (DWORD child_pid : descendants) {
         terminate_pid(child_pid, 1);
     }
-    if (pipe_thread_.joinable()) pipe_thread_.join();
 }
 
 bool ProcessManager::exit_code(int* out) const {

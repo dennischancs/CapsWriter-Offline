@@ -8,22 +8,10 @@
 #include <memory>
 #include <string>
 #include <vector>
-#include <functional>
+#include "app/install_paths.h"
 
 class TrayController;
-class TrayMenu;
 class ProcessManager;
-
-// Resolved executable paths — auto-detected or user-specified via --root.
-struct ToolPaths {
-    std::wstring root_dir;          // Project root containing config files and models/
-    std::wstring server_exe;        // Full path to start_server.exe, or "python.exe" + script
-    std::wstring batch_exe;         // Full path to batch_transcribe.exe, or "python.exe" + script
-    std::wstring config_exe;        // Full path to config_form.exe, or "python.exe"
-    bool use_python_for_server = false;
-    bool use_python_for_batch  = false;
-    bool use_python_for_config = false;
-};
 
 // Lamp color state (for the colored CStatic indicator).
 enum class Lamp { Red = 1, Yellow = 2, Green = 3 };
@@ -38,23 +26,19 @@ public:
     void DetachTray();
 
     // Resolve exe paths + refresh models on startup.
-    void ResolveToolPaths();
+    bool ResolveToolPaths();
     void RefreshModels();
 
     // Start / Stop batch transcription — called by MainFrame button handlers.
     void StartBatch(const std::wstring& target,
-                    const std::string& model_id,
+                    const std::wstring& model_id,
                     bool recursive, bool split_long, bool force,
                     bool hidden, bool start_server, bool stop_server);
     void StopBatch();
 
-    // Port probe — non-blocking, runs on own thread.
-    bool WaitForPort(uint16_t port, int timeout_ms = 180000);
-
     // Open helper (uses ShellExecuteW).
-    void OpenLogDir() const;
-    void OpenHotwordsFile() const;
-    void OpenLicense() const;
+    bool OpenLogDir(HWND owner) const;
+    bool OpenHotwordsFile(HWND owner) const;
 
     // Shutdown — called on app exit.
     void Shutdown();
@@ -62,7 +46,6 @@ public:
     // Accessors.
     const ToolPaths& paths() const { return paths_; }
     TrayController* tray() { return tray_.get(); }
-    ProcessManager* server_proc() { return server_proc_.get(); }
     ProcessManager* batch_proc() { return batch_proc_.get(); }
 
     // UI-independent message constants (duplicated from original, still used).
@@ -76,7 +59,6 @@ public:
     static constexpr UINT WM_APP_OPEN_LICENSE   = WM_USER + 207;
     static constexpr UINT WM_APP_OPEN_LOG_DIR   = WM_USER + 208;
     static constexpr UINT WM_APP_OPEN_HOTWORDS  = WM_USER + 209;
-    static constexpr UINT WM_APP_START_BATCH    = WM_USER + 210;
     static constexpr UINT WM_APP_STOP_BATCH     = WM_USER + 211;
     static constexpr UINT WM_APP_BATCH_STARTED  = WM_USER + 220;
     static constexpr UINT WM_APP_BATCH_DONE     = WM_USER + 221;
@@ -103,12 +85,8 @@ public:
     static void SetInstance(CapsWriterApp* p) { s_instance = p; }
 
 private:
-    std::wstring ProjectRoot() const;
     static std::wstring ParseCommandLineRoot();
-    ProcessManager* StartServerProcess();
-
     std::unique_ptr<TrayController> tray_;
-    std::unique_ptr<ProcessManager> server_proc_;
     std::unique_ptr<ProcessManager> batch_proc_;
     ToolPaths paths_;
     HWND msg_target_ = nullptr;

@@ -47,16 +47,13 @@ std::string iso8601_now();
 std::optional<std::string> read_file_text(std::wstring_view path);
 bool write_file_text(std::wstring_view path, std::string_view content);
 
-// Windows model directory scanning — match models/ folders with .safetensors or .onnx content.
-// 结果按目录顺序（优先级）排序：sensevoice → fun_asr_nano → qwen 各变体 → paraformer。
+// Windows model discovery checks all required model files under the standard models/ layout.
 struct ModelEntry { std::wstring id; std::wstring label; };
 std::vector<ModelEntry> installed_model_choices(std::wstring_view root);
 
-// 默认模型解析：config_server.py 当前选择优先（qwen auto 按内存 + 已装目录解析变体），
-// 指向的模型不存在时回退到优先级第一项。
+// Keep the configured engine if its files are present. Fall back to the first installed engine.
 std::wstring resolve_default_model(std::wstring_view root,
-                                  const std::vector<ModelEntry>& installed,
-                                  uint64_t memory_bytes);
+                                  const std::vector<ModelEntry>& installed);
 
 // Read / write model selection inside config_server.py (regex-based).
 std::optional<std::string> read_model_choice(std::string_view config_text);

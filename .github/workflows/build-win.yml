@@ -1,4 +1,4 @@
-name: Build Windows GUI
+name: Verify Windows GUI
 
 on:
   push:
@@ -6,64 +6,48 @@ on:
   pull_request:
     branches: [win]
   workflow_dispatch:
-    inputs:
-      config:
-        description: Build configuration
-        required: false
-        default: Release
-        type: choice
-        options:
-          - Release
-          - Debug
 
 jobs:
-  build-cpp:
-    name: CapsWriter.exe (C++ D2D)
-    runs-on: windows-latest
-    outputs:
-      artifact_name: capswriter-win-x64
+  verify-windows:
+    name: Windows x64 Release
+    runs-on: windows-2025-vs2026
     steps:
       - uses: actions/checkout@v4
-
-      - name: Initialize MSVC + Windows SDK
-        uses: ilammy/msvc-dev-cmd@v1
-
-      - name: CMake version
-        run: cmake --version
-
-      - name: Configure CMake
-        shell: pwsh
-        run: |
-          cmake -B build -S win32/CapsWriter -G "Visual Studio 18 2026" -A x64 `
-            -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded$<$<CONFIG:Debug>:Debug>"
-
-      - name: Build Release
-        shell: pwsh
-        run: cmake --build build --config Release --parallel
-
-      - name: Upload CapsWriter.exe
-        uses: actions/upload-artifact@v4
-        with:
-          name: capswriter-win-x64
-          path: build/Release/CapsWriter.exe
-
-  test-python:
-    name: Python backend
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
-          cache: pip
-
-      - name: Install deps (minimal)
+      - name: Build native GUI
+        shell: pwsh
         run: |
-          python -m pip install --upgrade pip
-          pip install soundfile websockets numpy
-
-      - name: Run Python tests
+          cmake -S win32/CapsWriter -B build/gui -G "Visual Studio 18 2026" -A x64
+          cmake --build build/gui --config Release --parallel
+      - name: Test native process handling
+        run: ctest --test-dir build/gui -C Release --output-on-failure --no-tests=error
+      - name: Install Python dependencies
+        run: python -m pip install -r scripts/requirements-win-gui-helpers.txt
+      - name: Test Windows batch backend
+        run: python -m unittest discover -s tests -p "*_test.py" -v
+      - name: Build supplementary GUI package
+        shell: pwsh
         run: |
-          python -m unittest discover -s tests -p "test_*.py" -v 2>&1 || true
+          ./scripts/build-win-gui-helpers.ps1 -OutputDir build/gui-package
+          python scripts/smoke-win-gui-helpers.py build/gui-package
+          Copy-Item build/gui/Release/capswriter.exe build/gui-package/CapsWriter.exe
+          Copy-Item docs/windows-gui-install.md build/gui-package/README.md
+      - name: Upload verified GUI and helpers
+        uses: actions/upload-artifact@v4
+        with:
+          name: CapsWriter-Windows-GUI-x64
+          if-no-files-found: error
+          path: build/gui-package/
+
+  verify-portable:
+    name: Batch backend on macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: python -m pip install rich colorama
+      - run: python -m unittest discover -s tests -p "*_test.py" -v

@@ -250,7 +250,7 @@ def client_summary(fields, root, version, platform_name):
 def server_summary(fields, root, version, memory=None):
     values = _index(fields)
     engine = values['ServerConfig.model_type']['text']
-    variant = values['ServerConfig.qwen_mlx_variant']['text']
+    variant = values.get('ServerConfig.qwen_mlx_variant', {}).get('text', 'auto')
     shown_engine, shown_variant = shown_server_model(engine, variant, memory, root)
     return [
         '版本：%s' % version,
@@ -261,7 +261,7 @@ def server_summary(fields, root, version, memory=None):
             values['ServerConfig.port']['text'],
         ),
         '模型：%s' % shown_engine,
-        '后端：%s' % values['ServerConfig.model_backend']['text'],
+        '后端：%s' % values.get('ServerConfig.model_backend', {}).get('text', 'auto'),
         'Qwen 规格：%s' % shown_variant,
         '托盘：%s' % _on_off(values['ServerConfig.enable_tray']['value']),
         '日志级别：%s' % values['ServerConfig.log_level']['text'],
@@ -273,7 +273,11 @@ def _qwen_selector():
     """只载入规格选择。打包后的 batch_transcribe 是可执行文件，不能当模块导入。"""
     import importlib.util
 
-    path = Path(__file__).resolve().parents[1] / 'server' / 'engines' / 'mlx' / 'variant.py'
+    if getattr(sys, 'frozen', False):
+        core_dir = Path(sys._MEIPASS)
+    else:
+        core_dir = Path(__file__).resolve().parents[1]
+    path = core_dir / 'server' / 'engines' / 'mlx' / 'variant.py'
     spec = importlib.util.spec_from_file_location('qwen_mlx_variant', path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

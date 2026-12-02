@@ -16,9 +16,11 @@ public:
     // Return NIF flags + callback message used by owner window.
     UINT callback_message() const noexcept { return callback_msg_; }
     bool created() const noexcept { return nid_.cbSize == sizeof(NOTIFYICONDATAW); }
+    bool version_four() const noexcept { return version_four_; }
 
 private:
     NOTIFYICONDATAW nid_ = {};
     UINT callback_msg_ = 0;
+    bool version_four_ = false;
     static constexpr UINT kBaseMsg = WM_USER + 100;
 };

@@ -13,6 +13,9 @@
 
 // Need Lamp enum and message constants from capswriter_app.h.
 #include "app/capswriter_app.h"
+#include "config/config_bridge.h"
+
+#include <future>
 
 // Icon resource ID — matches resource.rc.
 #include "resource.h"
@@ -29,6 +32,10 @@
 class CPlainTab : public Win32xx::CTab {
 public:
     virtual LRESULT OnNotifyReflect(WPARAM, LPARAM) override { return 0; }
+};
+
+class CPathEdit : public Win32xx::CEdit {
+    LRESULT WndProc(UINT msg, WPARAM wparam, LPARAM lparam) override;
 };
 
 // ---------------------------------------------------------------------------
@@ -60,6 +67,7 @@ private:
     void CreateBatchPage();
     void CreateSettingsPage();
     void DoLayout();
+    void UpdateFonts(UINT dpi);
     void ApplyTabVisibility();  // Called on TCN_SELCHANGE + DoLayout.
     void ApplyFonts();          // Segoe UI 统一应用到所有子控件。
 
@@ -71,9 +79,14 @@ private:
     void SyncModelCombos();          // Rebuild model + settings combos from app state.
     void HandleModelRefreshTimer();  // WM_TIMER: rescan models, sync UI when changed.
     void UpdateButtonStates(bool running);
+    void BeginConfigOperation(std::optional<ConfigFields> edited);
+    void PollConfigOperation();
+    void UpdateConfigControls();
+    void SaveSettings();
+    void SyncSettingsModels();
 
     // Tray menu popup.
-    void ShowTrayMenu();
+    void ShowTrayMenu(POINT anchor);
 
     // Lamp state.
     Lamp lamp_ = Lamp::Yellow;
@@ -84,7 +97,7 @@ private:
 
     // ---- Native Win32++ controls (all owned by MainFrame) ----
     CPlainTab              tab_;
-    Win32xx::CEdit         path_edit_;
+    CPathEdit              path_edit_;
     Win32xx::CButton       browse_btn_;
     Win32xx::CStatic       model_label_;
     Win32xx::CButton       model_refresh_btn_;
@@ -114,6 +127,17 @@ private:
     Win32xx::CStatic       settings_label_model_;
     Win32xx::CComboBox     settings_cb_model_;
     Win32xx::CButton       settings_save_btn_;
+    Win32xx::CButton       settings_reload_btn_;
+    Win32xx::CStatic       settings_status_;
+    Win32xx::CStatic       settings_label_close_;
+    Win32xx::CComboBox     settings_cb_close_;
+    bool close_prompt_open_ = false;
+    bool config_requested_ = false;
+    bool config_saving_ = false;
+    bool batch_running_ = false;
+    std::optional<ConfigFields> config_fields_;
+    std::future<ConfigResult> config_operation_;
+    std::vector<std::wstring> settings_model_ids_;
 
     // Row layout constants.
     static constexpr int kMargin = 24;  // 现代留白边距
@@ -124,14 +148,18 @@ private:
     static constexpr int IDC_START         = 1003;
     static constexpr int IDC_STOP          = 1004;
     static constexpr int IDC_SETTINGS_SAVE = 1005;
+    static constexpr int IDC_CLOSE_BEHAVIOR = 1007;
+    static constexpr int IDC_SETTINGS_RELOAD = 1008;
 
     // Model state.
     std::vector<std::wstring> combo_ids_;   // Model ids parallel to model_cb_ items.
     std::wstring selected_model_id_;       // Id of the combo selection (ASCII).
     int batch_total_ = 0;
     int batch_current_ = 0;
+    bool batch_stopping_ = false;
 
     // Auto model-refresh timer (rescans models/ every few seconds).
     static constexpr UINT_PTR kModelRefreshTimerId = 1;
     static constexpr UINT     kModelRefreshIntervalMs = 5000;
+    static constexpr UINT_PTR kConfigTimerId = 2;
 };

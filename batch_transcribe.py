@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import os
 import queue
@@ -368,6 +369,17 @@ def server_is_up(host: str, port: int, timeout: float = 1.0) -> bool:
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if os.name == 'nt':
+        # Windows os.kill(pid, 0) terminates the process with exit code 0.
+        import _winapi
+        try:
+            process = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+        except OSError as exc:
+            return exc.winerror == _winapi.ERROR_ACCESS_DENIED
+        try:
+            return _winapi.WaitForSingleObject(process, 0) == _winapi.WAIT_TIMEOUT
+        finally:
+            _winapi.CloseHandle(process)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -511,6 +523,12 @@ def process_started_at(pid, runner=None):
 
 def listening_server_started_at(port, listener_lookup=None, started_lookup=None):
     """端口上最早那个监听进程的启动时间。没有就返回 None。"""
+    if os.name == 'nt' and listener_lookup is None and started_lookup is None:
+        times = [
+            p['Started'] / 1000 for p in windows_listener_processes(port)
+            if isinstance(p.get('Started'), (int, float))
+        ]
+        return min(times, default=None)
     listeners = listener_pids(port) if listener_lookup is None else listener_lookup(port)
     lookup = process_started_at if started_lookup is None else started_lookup
     times = []
@@ -560,8 +578,9 @@ def apply_model_choice(
     if same_engine and same_variant and not loaded_differs and not stale:
         print(f'模型: {label}')
         return False
+    updated = None
     if not (same_engine and same_variant):
-        path.write_text(write_model_choice(text, model), encoding='utf-8')
+        updated = write_model_choice(text, model)
         current_label = model_label(menu_id_for(current_engine, current_variant, memory, present))
         print(f'模型从 {current_label} 换成 {label}。正在重启服务端。')
     elif loaded_differs:
@@ -570,36 +589,141 @@ def apply_model_choice(
         print(f'配置比正在运行的服务端新，正在重启后再用 {label}。')
     if restart is not None:
         restart()
+    if updated is not None:
+        path.write_text(updated, encoding='utf-8')
     return True
 
 
+def windows_listener_processes(port):
+    """Return listener details from Windows without relying on localized netstat text."""
+    script = f"""
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$owners = Get-NetTCPConnection -State Listen -LocalPort {int(port)} -ErrorAction SilentlyContinue |
+    Select-Object -ExpandProperty OwningProcess -Unique
+$rows = @(
+    foreach ($owner in $owners) {{
+        $process = Get-CimInstance Win32_Process -Filter "ProcessId = $owner" -ErrorAction SilentlyContinue
+        [pscustomobject]@{{
+            Pid = [int]$owner
+            Exe = $process.ExecutablePath
+            Command = $process.CommandLine
+            Started = if ($process.CreationDate) {{
+                ([DateTimeOffset]$process.CreationDate).ToUnixTimeMilliseconds()
+            }} else {{ $null }}
+        }}
+    }}
+)
+ConvertTo-Json -InputObject $rows -Compress
+"""
+    try:
+        result = subprocess.run(
+            ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
+            capture_output=True, encoding='utf-8', errors='replace', check=True, timeout=10,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        owners = json.loads(result.stdout)
+        return owners if isinstance(owners, list) else []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+
+
+def windows_install_server(process, root):
+    """Only match the server executable or Python entry point from this installation."""
+    executable = process.get('Exe')
+    if not executable:
+        return False
+    executable = Path(executable).resolve()
+    if executable == (root / 'start_server.exe').resolve():
+        return True
+    if not executable.stem.lower().startswith('python'):
+        return False
+    # Match the script argument, so an unrelated command carrying this name as
+    # a later argument cannot be stopped.
+    command = process.get('Command') or ''
+    args = re.match(r'^\s*(?:"[^"]+"|\S+)\s+(?:-u\s+)?(?:"([^"]+)"|(\S+))', command)
+    if not args:
+        return False
+    script = Path(args[1] or args[2])
+    return script.is_absolute() and script.resolve() == (root / 'start_server.py').resolve()
+
+
+def stop_windows_server(host, port):
+    try:
+        loopback = host.lower() == 'localhost' or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        raise RuntimeError(f'无法自动重启远程服务端 {host}:{port}。请在服务端更换模型。')
+
+    listeners = windows_listener_processes(port)
+    owned = [
+        p['Pid'] for p in listeners
+        if p['Pid'] > 1 and p['Pid'] != os.getpid() and windows_install_server(p, ROOT)
+    ]
+    if not owned or len(owned) != len(listeners):
+        if server_is_up(host, port, timeout=0.4):
+            raise RuntimeError(f'{host}:{port} 由其他程序或安装目录占用。请在对应服务端更换模型。')
+        return
+    for pid in owned:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+
 def restart_running_server():
-    """结束正在听 6016 的服务端。下一轮 ensure_server 会按新模型拉起。"""
+    """结束本地服务端并等待配置端口释放。下一轮 ensure_server 会按新模型拉起。"""
     host, port = server_endpoint()
     if not server_is_up(host, port, timeout=0.4):
         return
-    result = subprocess.run(
-        ['lsof', '-nP', f'-iTCP:{port}', '-sTCP:LISTEN', '-t'],
-        capture_output=True, text=True, check=False,
-    )
-    pids = []
-    for line in (result.stdout or '').splitlines():
-        try:
-            pid = int(line.strip())
-        except ValueError:
-            continue
-        if pid > 0 and pid != os.getpid():
-            pids.append(pid)
-    for pid in pids:
-        try:
-            os.kill(pid, 15)
-        except OSError:
-            continue
+    if os.name == 'nt':
+        stop_windows_server(host, port)
+    else:
+        for pid in listener_pids(port):
+            if pid == os.getpid():
+                continue
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                continue
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline and server_is_up(host, port, timeout=0.3):
         time.sleep(0.3)
     if server_is_up(host, port, timeout=0.4):
         raise RuntimeError(f'服务端仍占用 {host}:{port}，模型没有换上')
+
+
+def restart_server_for_model(start: bool):
+    if not start:
+        host, port = server_endpoint()
+        if server_is_up(host, port, timeout=0.4):
+            raise RuntimeError(f'切换模型需要重启 {host}:{port}。请勾选启动服务端后重试。')
+        return
+    restart_running_server()
+
+
+def launch_server(command, log_handle):
+    options = {'cwd': str(ROOT), 'stdout': log_handle, 'stderr': subprocess.STDOUT}
+    if os.name != 'nt':
+        return subprocess.Popen(command, start_new_session=True, **options)
+    options['creationflags'] = subprocess.CREATE_NO_WINDOW
+    if not getattr(sys, 'frozen', False):
+        return subprocess.Popen(command, **options)
+
+    # This is a separate PyInstaller application that can outlive this batch.
+    # Don't make it use our onefile extraction directory to resolve its DLLs.
+    import ctypes
+    set_dll_directory = ctypes.windll.kernel32.SetDllDirectoryW
+    set_dll_directory.argtypes = [ctypes.c_wchar_p]
+    env = {**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'}
+    for key in tuple(env):
+        if key.startswith('_PYI_'):
+            del env[key]
+    set_dll_directory(None)
+    try:
+        return subprocess.Popen(command, env=env, **options)
+    finally:
+        set_dll_directory(sys._MEIPASS)
 
 
 def ensure_server(start: bool, timeout: float) -> subprocess.Popen | None:
@@ -615,16 +739,9 @@ def ensure_server(start: bool, timeout: float) -> subprocess.Popen | None:
     log_dir = ROOT / 'logs'
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / 'batch_server.log'
-    log_handle = open(log_path, 'ab')
     print(f'正在启动服务端，日志: {log_path}')
-    process = subprocess.Popen(
-        command,
-        cwd=str(ROOT),
-        stdout=log_handle,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-    log_handle.close()
+    with log_path.open('ab') as log_handle:
+        process = launch_server(command, log_handle)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if server_is_up(host, port):
@@ -938,7 +1055,7 @@ async def run_batch(args: argparse.Namespace, stop: StopFlag | None = None) -> R
         started = listening_server_started_at(port) if server_up else None
         apply_model_choice(
             chosen,
-            restart=restart_running_server,
+            restart=lambda: restart_server_for_model(start=not args.no_start_server),
             server_up=server_up,
             loaded_model=read_loaded_model(),
             config_stale=config_is_newer_than_server(ROOT / 'config_server.py', started),
@@ -1031,14 +1148,29 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global ROOT
     incoming = list(sys.argv[1:] if argv is None else argv)
+    if incoming[:1] == ['--install-root']:
+        if len(incoming) < 2 or not Path(incoming[1]).is_dir():
+            print('--install-root 需要有效的安装目录', file=sys.stderr)
+            return 2
+        ROOT = Path(incoming[1]).resolve()
+        sys.path.insert(0, str(ROOT))
+        del incoming[:2]
     if incoming[:1] == ['--prepare']:
         start = '--no-start-server' not in incoming
         message = prepare_server(start=start, timeout=SERVER_WAIT_SECONDS)
         print(message)
         return 0 if str(message).startswith('ready ') else 1
     if incoming == ['--stop-background']:
-        stop_background_servers(ROOT, server_endpoint()[1])
+        if os.name == 'nt':
+            try:
+                restart_running_server()
+            except (OSError, RuntimeError) as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+        else:
+            stop_background_servers(ROOT, server_endpoint()[1])
         return 0
     if not incoming:
         if sys.platform == 'darwin':

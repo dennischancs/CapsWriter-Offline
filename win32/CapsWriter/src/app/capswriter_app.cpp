@@ -4,19 +4,13 @@
 #include "tray/tray_controller.h"
 #include "tray/tray_menu.h"
 
+#include <commctrl.h>
 #include <shellapi.h>
-#include <shlobj.h>
-#include <filesystem>
-#include <thread>
-#include <chrono>
-#include <sstream>
-#include <fstream>
-#include <algorithm>
-#include <regex>
+#include <shobjidl.h>
+#include <wrl/client.h>
+#include <utility>
 
 namespace fs = std::filesystem;
-
-static constexpr uint16_t kDefaultPort = 6016;
 
 CapsWriterApp::CapsWriterApp() = default;
 CapsWriterApp::~CapsWriterApp() = default;
@@ -26,7 +20,7 @@ CapsWriterApp::~CapsWriterApp() = default;
 // ---------------------------------------------------------------------------
 
 void CapsWriterApp::AttachTray(HWND owner_hwnd) {
-    tray_ = std::make_unique<TrayController>();
+    if (!tray_) tray_ = std::make_unique<TrayController>();
     tray_->Create(owner_hwnd);
 }
 
@@ -42,6 +36,7 @@ std::wstring CapsWriterApp::ParseCommandLineRoot() {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::wstring result;
+    if (!argv) return result;
     for (int i = 1; i < argc; ++i) {
         if (_wcsicmp(argv[i], L"--root") == 0 && i + 1 < argc) {
             result = argv[i + 1];
@@ -52,68 +47,132 @@ std::wstring CapsWriterApp::ParseCommandLineRoot() {
     return result;
 }
 
-std::wstring CapsWriterApp::ProjectRoot() const {
-    wchar_t exe_path[MAX_PATH] = {};
-    DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
-    if (len == 0) return L".";
-    fs::path p(exe_path);
-    auto parent = p.parent_path();
-    fs::path cur = parent;
-    for (int i = 0; i < 5; ++i) {
-        if (fs::exists(cur / L"config_server.py") ||
-            fs::exists(cur / L"models")) {
-            return cur.wstring();
-        }
-        auto prev = cur;
-        cur = cur.parent_path();
-        if (cur == prev) break;
-    }
-    return parent.wstring();
+namespace {
+constexpr wchar_t kSettingsKey[] = L"Software\\CapsWriter";
+constexpr wchar_t kInstallDirValue[] = L"InstallDirectory";
+
+fs::path ExeDirectory() {
+    std::wstring path(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (!length || length == path.size()) return {};
+    path.resize(length);
+    return fs::path(path).parent_path();
 }
 
-void CapsWriterApp::ResolveToolPaths() {
-    ToolPaths tp;
+fs::path FindPython() {
+    std::wstring path(32768, L'\0');
+    const DWORD length = SearchPathW(nullptr, L"python.exe", nullptr,
+                                     static_cast<DWORD>(path.size()), path.data(), nullptr);
+    if (!length || length >= path.size()) return {};
+    path.resize(length);
+    return path;
+}
 
-    std::wstring explicit_root = ParseCommandLineRoot();
-    if (!explicit_root.empty()) {
-        fs::path p(explicit_root);
-        tp.root_dir = p.wstring();
-    } else {
-        tp.root_dir = ProjectRoot();
+fs::path ReadInstallDirectory() {
+    DWORD bytes = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, kInstallDirValue,
+                     RRF_RT_REG_SZ, nullptr, nullptr, &bytes) != ERROR_SUCCESS ||
+        bytes < sizeof(wchar_t) || bytes > 32768 * sizeof(wchar_t)) return {};
+    std::wstring path(bytes / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, kInstallDirValue,
+                     RRF_RT_REG_SZ, nullptr, path.data(), &bytes) != ERROR_SUCCESS) return {};
+    path.resize(bytes / sizeof(wchar_t) - 1);
+    return path;
+}
+
+bool SaveInstallDirectory(const std::wstring& path) {
+    return RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, kInstallDirValue, REG_SZ,
+                         path.c_str(), static_cast<DWORD>((path.size() + 1) * sizeof(wchar_t)))
+                         == ERROR_SUCCESS;
+}
+
+bool OfferChooseFolder(const fs::path& path, const InstallCheck& check) {
+    std::wstring description = L"请选择包含服务端和配置文件的 CapsWriter 安装目录。有效的目录会在下次启动时自动使用。";
+    if (!path.empty()) description += L"\n\n当前检查：" + path.native();
+    if (!check.missing.empty()) {
+        description += L"\n缺少以下组件：";
+        for (const auto& item : check.missing) description += L"\n• " + item;
     }
 
-    fs::path root(tp.root_dir);
+    const TASKDIALOG_BUTTON choose{100, L"选择安装目录…"};
+    TASKDIALOGCONFIG dialog{};
+    dialog.cbSize = sizeof(dialog);
+    dialog.pszWindowTitle = L"CapsWriter";
+    dialog.pszMainInstruction = L"未找到完整的 CapsWriter 安装";
+    dialog.pszContent = description.c_str();
+    dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
+    dialog.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    dialog.cButtons = 1;
+    dialog.pButtons = &choose;
+    dialog.nDefaultButton = choose.nButtonID;
+    int button = IDCANCEL;
+    return SUCCEEDED(TaskDialogIndirect(&dialog, &button, nullptr, nullptr)) && button == choose.nButtonID;
+}
 
-    auto try_exe = [&](const wchar_t* filename, std::wstring& out_exe) -> bool {
-        fs::path candidate = root / filename;
-        if (fs::exists(candidate)) {
-            out_exe = candidate.wstring();
+fs::path ChooseInstallDirectory(const fs::path& start) {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IFileOpenDialog> dialog;
+    if (FAILED(CoCreateInstance(__uuidof(FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(dialog.GetAddressOf())))) return {};
+    FILEOPENDIALOGOPTIONS options{};
+    if (FAILED(dialog->GetOptions(&options)) ||
+        FAILED(dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM |
+                                  FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR))) return {};
+    dialog->SetTitle(L"选择 CapsWriter 安装目录");
+    dialog->SetOkButtonLabel(L"使用此目录");
+    ComPtr<IShellItem> initial;
+    if (!start.empty() && SUCCEEDED(SHCreateItemFromParsingName(
+            start.c_str(), nullptr, IID_PPV_ARGS(initial.GetAddressOf())))) {
+        dialog->SetFolder(initial.Get());
+    }
+    if (FAILED(dialog->Show(nullptr))) return {};
+    ComPtr<IShellItem> selected;
+    if (FAILED(dialog->GetResult(selected.GetAddressOf()))) return {};
+    PWSTR name = nullptr;
+    const HRESULT hr = selected->GetDisplayName(SIGDN_FILESYSPATH, &name);
+    const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> value(name, CoTaskMemFree);
+    return SUCCEEDED(hr) && value ? fs::path(value.get()) : fs::path{};
+}
+} // namespace
+
+bool CapsWriterApp::ResolveToolPaths() {
+    const auto gui_dir = ExeDirectory();
+    const auto python = FindPython();
+    const fs::path explicit_root = ParseCommandLineRoot();
+    auto root = explicit_root.empty() ? gui_dir : explicit_root;
+    auto check = CheckInstallation(root, gui_dir, python);
+    if (check.ready()) {
+        paths_ = std::move(check.tools);
+        return true;
+    }
+
+    if (explicit_root.empty()) {
+        const auto saved = ReadInstallDirectory();
+        if (!saved.empty()) {
+            auto remembered = CheckInstallation(saved, gui_dir, python);
+            if (remembered.ready()) {
+                paths_ = std::move(remembered.tools);
+                return true;
+            }
+            root = saved;
+            check = std::move(remembered);
+        }
+    }
+
+    while (OfferChooseFolder(root, check)) {
+        root = ChooseInstallDirectory(root);
+        if (root.empty()) return false;
+        check = CheckInstallation(root, gui_dir, python);
+        if (check.ready()) {
+            paths_ = std::move(check.tools);
+            if (!SaveInstallDirectory(paths_.root_dir)) {
+                MessageBoxW(nullptr, L"安装目录已找到，但未能保存。下次启动时可能需要重新选择。",
+                            L"CapsWriter", MB_OK | MB_ICONWARNING);
+            }
             return true;
         }
-        fs::path parent_candidate = root.parent_path() / filename;
-        if (fs::exists(parent_candidate)) {
-            out_exe = parent_candidate.wstring();
-            return true;
-        }
-        return false;
-    };
-
-    if (!try_exe(L"start_server.exe", tp.server_exe)) {
-        tp.server_exe = L"python.exe";
-        tp.use_python_for_server = true;
     }
-
-    if (!try_exe(L"batch_transcribe.exe", tp.batch_exe)) {
-        tp.batch_exe = L"python.exe";
-        tp.use_python_for_batch = true;
-    }
-
-    if (!try_exe(L"config_form.exe", tp.config_exe)) {
-        tp.config_exe = L"python.exe";
-        tp.use_python_for_config = true;
-    }
-
-    paths_ = tp;
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -127,157 +186,77 @@ void CapsWriterApp::RefreshModels() {
         current_models.push_back({m.id, m.label});
     }
 
-    // 解析默认模型：config 当前选择 → qwen auto 按内存/已装目录解析 → 优先级第一项。
-    MEMORYSTATUSEX ms = {};
-    ms.dwLength = sizeof(ms);
-    GlobalMemoryStatusEx(&ms);
-    default_model_id = resolve_default_model(paths_.root_dir, models, ms.ullTotalPhys);
+    default_model_id = resolve_default_model(paths_.root_dir, models);
 }
 
-// ---------------------------------------------------------------------------
-// Helper to PostMessage to MainFrame (if available)
-// ---------------------------------------------------------------------------
-#define POST_MSG(msg, wp, lp) \
-    if (msg_target_) { PostMessageW(msg_target_, msg, wp, lp); }
-
-// ---------------------------------------------------------------------------
-// Start server subprocess
-// ---------------------------------------------------------------------------
-
-ProcessManager* CapsWriterApp::StartServerProcess() {
-    server_proc_ = std::make_unique<ProcessManager>();
-    ProcessConfig spcfg;
-    spcfg.exe = paths_.server_exe;
-    spcfg.working_dir = paths_.root_dir;
-    if (paths_.use_python_for_server) {
-        spcfg.args = { L"-u", L"start_server.py" };
-    }
-    // exe variant — PyInstaller may accept no args, reads config_server.py.
-
-    if (!server_proc_->Start(spcfg,
-        // on_line — PostMessage to UI thread
-        [this](std::string line) {
-            auto* s = new std::string(std::move(line));
-            POST_MSG(WM_APP_LOG, reinterpret_cast<WPARAM>(s), 0);
-        },
-        // on_exit — signal lamp
-        [this](int code) {
-            POST_MSG(WM_APP_EXIT, 0, static_cast<LPARAM>(code));
-        })) {
-        server_proc_.reset();
-        return nullptr;
-    }
-    return server_proc_.get();
-}
-
-// ---------------------------------------------------------------------------
-// StartBatch
-// ---------------------------------------------------------------------------
-
+// The batch CLI owns model preparation, the configured endpoint, and the lifetime
+// of any server it starts. Launching another server here would bypass that policy.
 void CapsWriterApp::StartBatch(const std::wstring& target,
-                                const std::string& model_id,
+                                const std::wstring& model_id,
                                 bool recursive, bool split_long, bool force,
                                 bool hidden, bool start_server, bool stop_server) {
-    // Step 1 — maybe start server first.
-    bool port_open = is_port_open(kDefaultPort);
-    if (start_server && !port_open) {
-        POST_MSG(WM_APP_LAMP, static_cast<WPARAM>(2/*Yellow*/), 0);
+    if (batch_proc_ && batch_proc_->running()) return;
 
-        if (!StartServerProcess()) {
-            POST_MSG(WM_APP_LAMP, static_cast<WPARAM>(1/*Red*/), 0);
-            return;
-        }
-
-        // Wait for port on detach thread, then post StartBatch.
-        std::thread([this, target, model_id, recursive, split_long, force, hidden, stop_server] {
-            if (WaitForPort(kDefaultPort, 180000)) {
-                POST_MSG(WM_APP_LAMP, static_cast<WPARAM>(3/*Green*/), 0);
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                POST_MSG(WM_APP_START_BATCH, 0,
-                    reinterpret_cast<LPARAM>(new std::tuple<std::wstring,std::string,bool,bool,bool,bool,bool,bool>(
-                        target, model_id, recursive, split_long, force, hidden, true, stop_server)));
-            } else {
-                POST_MSG(WM_APP_LAMP, static_cast<WPARAM>(2/*Yellow*/), 0);
-            }
-        }).detach();
-        return;
+    batch_proc_ = std::make_unique<ProcessManager>();
+    ProcessConfig cfg;
+    cfg.exe = paths_.batch_exe;
+    cfg.working_dir = paths_.root_dir;
+    if (paths_.use_python_for_batch) {
+        cfg.args = {L"-X", L"utf8", L"-u", L"batch_transcribe.py"};
+    } else if (paths_.batch_needs_install_root) {
+        cfg.args = {L"--install-root", paths_.root_dir};
     }
+    // The option terminator keeps paths distinct from command switches.
+    if (!model_id.empty()) {
+        cfg.args.push_back(L"--model");
+        cfg.args.push_back(model_id);
+    }
+    if (!recursive) cfg.args.push_back(L"--no-recursive");
+    if (!split_long) cfg.args.push_back(L"--no-long-fallback");
+    if (force) cfg.args.push_back(L"--force");
+    if (hidden) cfg.args.push_back(L"--hidden");
+    if (!start_server) cfg.args.push_back(L"--no-start-server");
+    if (stop_server) cfg.args.push_back(L"--stop-server");
+    cfg.args.push_back(L"--");
+    cfg.args.push_back(target);
 
-    // Step 2 — Run batch directly (or deferred by WM_APP_START_BATCH above).
-    // Note: if start_server was requested but port is already open, fall through here.
-    // If deferred, we don't reach this point.
-    {
-        POST_MSG(WM_APP_LAMP, static_cast<WPARAM>(3/*Green*/), 0);
-
-        batch_proc_ = std::make_unique<ProcessManager>();
-        ProcessConfig bcfg;
-        bcfg.exe = paths_.batch_exe;
-        bcfg.working_dir = paths_.root_dir;
-        if (paths_.use_python_for_batch) {
-            bcfg.args = { L"-u", L"batch_transcribe.py" };
-        } else {
-            bcfg.args = {};
+    const HWND target_window = msg_target_;
+    auto show_log = [target_window](std::string line) {
+        auto text = std::make_unique<std::string>(std::move(line));
+        if (PostMessageW(target_window, WM_APP_LOG, reinterpret_cast<WPARAM>(text.get()), 0)) {
+            text.release();
         }
-        bcfg.args.push_back(target);
-
-        // 传入所选模型 — batch_transcribe 负责：写入 config_server.py，
-        // 配置或正在运行的模型不一致时先重启服务端（即"默认加载模型"）。
-        if (!model_id.empty()) {
-            bcfg.args.push_back(L"--model");
-            bcfg.args.push_back(std::wstring(model_id.begin(), model_id.end()));  // ID 为 ASCII
-        }
-
-        if (!recursive) bcfg.args.push_back(L"--no-recursive");
-        if (!split_long) bcfg.args.push_back(L"--no-long-fallback");
-        if (force)     bcfg.args.push_back(L"--force");
-        if (hidden)    bcfg.args.push_back(L"--hidden");
-        if (!start_server) bcfg.args.push_back(L"--no-start-server");
-        if (stop_server) bcfg.args.push_back(L"--stop-server");
-
-        batch_proc_->Start(bcfg,
-            [this](std::string line) {
-                auto* s = new std::string(std::move(line));
-                POST_MSG(WM_APP_LOG, reinterpret_cast<WPARAM>(s), 0);
-            },
-            [this](int code) {
-                POST_MSG(WM_APP_EXIT, 1 /*batch*/, static_cast<LPARAM>(code));
-            });
+    };
+    if (!batch_proc_->Start(cfg, show_log, [target_window](int code) {
+            PostMessageW(target_window, WM_APP_EXIT, 0, static_cast<LPARAM>(code));
+        })) {
+        show_log("ERROR 无法启动批量转录。请检查 batch_transcribe.exe 或 Python 环境。");
+        PostMessageW(target_window, WM_APP_EXIT, 0, 1);
     }
 }
 
 void CapsWriterApp::StopBatch() {
-    if (batch_proc_ && batch_proc_->running()) {
-        batch_proc_->Stop(3000);
-    }
-}
-
-bool CapsWriterApp::WaitForPort(uint16_t port, int timeout_ms) {
-    using namespace std::chrono;
-    auto start = steady_clock::now();
-    while (duration_cast<milliseconds>(steady_clock::now() - start).count() < timeout_ms) {
-        if (is_port_open(port)) return true;
-        std::this_thread::sleep_for(milliseconds(500));
-    }
-    return false;
+    if (batch_proc_ && batch_proc_->running()) batch_proc_->Kill();
 }
 
 // ---------------------------------------------------------------------------
 // Open helpers
 // ---------------------------------------------------------------------------
 
-void CapsWriterApp::OpenLogDir() const {
-    std::wstring logs_path = paths_.root_dir + L"\\logs";
-    ShellExecuteW(nullptr, L"open", logs_path.c_str(), nullptr, nullptr, SW_SHOW);
+bool CapsWriterApp::OpenLogDir(HWND owner) const {
+    const auto folder = fs::path(paths_.root_dir) / L"logs";
+    std::error_code error;
+    fs::create_directories(folder, error);
+    return !error && reinterpret_cast<INT_PTR>(
+        ShellExecuteW(owner, L"open", folder.c_str(), nullptr, paths_.root_dir.c_str(), SW_SHOW)) > 32;
 }
 
-void CapsWriterApp::OpenHotwordsFile() const {
-    std::wstring hot_path = paths_.root_dir + L"\\hot.txt";
-    ShellExecuteW(nullptr, L"open", hot_path.c_str(), nullptr, nullptr, SW_SHOW);
-}
-
-void CapsWriterApp::OpenLicense() const {
-    std::wstring license = paths_.root_dir + L"\\LICENSE";
-    ShellExecuteW(nullptr, L"open", license.c_str(), nullptr, nullptr, SW_SHOW);
+bool CapsWriterApp::OpenHotwordsFile(HWND owner) const {
+    const auto path = fs::path(paths_.root_dir) / L"hot.txt";
+    std::error_code error;
+    if (!fs::is_regular_file(path, error)) return false;
+    return reinterpret_cast<INT_PTR>(
+        ShellExecuteW(owner, L"open", path.c_str(), nullptr, paths_.root_dir.c_str(), SW_SHOW)) > 32;
 }
 
 // ---------------------------------------------------------------------------
@@ -285,7 +264,6 @@ void CapsWriterApp::OpenLicense() const {
 // ---------------------------------------------------------------------------
 
 void CapsWriterApp::Shutdown() {
-    if (server_proc_)   { server_proc_->Stop(2000); server_proc_.reset(); }
     if (batch_proc_)    { batch_proc_->Stop(2000); batch_proc_.reset(); }
     tray_.reset();
 }

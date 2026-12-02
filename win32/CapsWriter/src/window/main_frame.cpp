@@ -4,19 +4,22 @@
 
 #include "window/main_frame.h"
 #include "app/capswriter_app.h"
+#include "shellcore/shellcore.h"
 #include "tray/tray_controller.h"
-#include "wxx_commondlg.h"
+#include "tray/tray_menu.h"
+#include "capswriter_version.h"
+#include "app_icon.h"
+#include <windowsx.h>
+#include <shellapi.h>
+#include <shobjidl.h>
+#include <wrl/implements.h>
+#include <filesystem>
+#include <charconv>
+#include <cmath>
 #include <unordered_map>
 #include <regex>
 #include <fstream>
 #include <string>
-#include <tuple>
-
-// Tray menu command IDs — no conflict with resource.h (120-122).
-static constexpr int TRY_OPEN_LOG     = 2000;
-static constexpr int TRY_SHOW_WINDOW  = 2001;
-static constexpr int TRY_OPEN_HOTWORDS = 2002;
-static constexpr int TRY_EXIT          = 2003;
 
 // ---------------------------------------------------------------------------
 // Helpers.
@@ -26,9 +29,76 @@ static constexpr int TRY_EXIT          = 2003;
 namespace {
 constexpr COLORREF kBgColor   = RGB(247, 248, 250);
 constexpr COLORREF kTextColor = RGB(52, 56, 64);
+constexpr wchar_t kGuiSettingsKey[] = L"Software\\CapsWriter";
+constexpr wchar_t kCloseBehaviorValue[] = L"CloseBehavior";
+constexpr DWORD kAskOnClose = 0;
+constexpr DWORD kHideOnClose = 1;
+constexpr DWORD kQuitOnClose = 2;
+constexpr int kCloseToTrayButton = 100;
+constexpr int kQuitAppButton = 101;
+
+std::optional<CloseChoice> ReadCloseChoice() {
+    DWORD choice = kAskOnClose;
+    DWORD size = sizeof(choice);
+    if (RegGetValueW(HKEY_CURRENT_USER, kGuiSettingsKey, kCloseBehaviorValue,
+                     RRF_RT_REG_DWORD, nullptr, &choice, &size) == ERROR_SUCCESS) {
+        if (choice == kHideOnClose) return CloseChoice::Tray;
+        if (choice == kQuitOnClose) return CloseChoice::Quit;
+    }
+    return std::nullopt;
+}
+
+int CloseChoiceIndex(std::optional<CloseChoice> choice) {
+    if (!choice) return static_cast<int>(kAskOnClose);
+    return *choice == CloseChoice::Tray ? kHideOnClose : kQuitOnClose;
+}
+
+bool WriteCloseChoice(DWORD choice) {
+    return RegSetKeyValueW(HKEY_CURRENT_USER, kGuiSettingsKey, kCloseBehaviorValue,
+                           REG_DWORD, &choice, sizeof(choice)) == ERROR_SUCCESS;
+}
+
+std::optional<ClosePrompt> PromptForClose(HWND owner) {
+    const TASKDIALOG_BUTTON actions[] = {
+        {kCloseToTrayButton, L"最小化到托盘\n在后台继续运行，可从托盘恢复窗口。"},
+        {kQuitAppButton, L"退出应用\n结束 CapsWriter 界面和正在进行的批量转录。"},
+    };
+    TASKDIALOGCONFIG dialog{};
+    dialog.cbSize = sizeof(dialog);
+    dialog.hwndParent = owner;
+    dialog.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION |
+                     TDF_POSITION_RELATIVE_TO_WINDOW;
+    dialog.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    dialog.pszWindowTitle = L"CapsWriter";
+    dialog.pszMainInstruction = L"关闭窗口时要怎么做？";
+    dialog.cButtons = static_cast<UINT>(std::size(actions));
+    dialog.pButtons = actions;
+    dialog.nDefaultButton = kCloseToTrayButton;
+    dialog.pszVerificationText = L"记住这次选择，下次不再询问";
+
+    int clicked = IDCANCEL;
+    BOOL remember = FALSE;
+    if (FAILED(TaskDialogIndirect(&dialog, &clicked, nullptr, &remember))) {
+        ::MessageBoxW(owner, L"无法打开关闭选项。可以从系统托盘菜单退出。",
+                      L"CapsWriter", MB_OK | MB_ICONWARNING);
+        return std::nullopt;
+    }
+    if (clicked == kCloseToTrayButton) return ClosePrompt{CloseChoice::Tray, remember != FALSE};
+    if (clicked == kQuitAppButton) return ClosePrompt{CloseChoice::Quit, remember != FALSE};
+    return std::nullopt;
+}
+
 HBRUSH UiBgBrush() {
     static HBRUSH s_brush = CreateSolidBrush(kBgColor);
     return s_brush;
+}
+const UINT kTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
+void SetWindowIcons(HWND window, UINT dpi) {
+    SendMessageW(window, WM_SETICON, ICON_BIG,
+        reinterpret_cast<LPARAM>(LoadAppIcon(dpi, false)));
+    SendMessageW(window, WM_SETICON, ICON_SMALL,
+        reinterpret_cast<LPARAM>(LoadAppIcon(dpi, true)));
 }
 }
 
@@ -36,6 +106,176 @@ static HWND MakeChild(Win32xx::CWnd& wnd, LPCTSTR cls, LPCTSTR text,
     DWORD style, int x, int y, int w, int h, Win32xx::CWnd& parent, UINT id) {
     return wnd.CreateEx(0, cls, text, style, x, y, w, h,
         parent.GetHwnd(), reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)));
+}
+
+namespace {
+constexpr DWORD kChooseFolderButton = 1;
+
+using Microsoft::WRL::ComPtr;
+using Microsoft::WRL::RuntimeClass;
+using Microsoft::WRL::RuntimeClassFlags;
+using Microsoft::WRL::ClassicCom;
+
+bool IsFileSystemDirectory(IShellItem* item) {
+    constexpr SFGAOF folder = SFGAO_FOLDER | SFGAO_FILESYSTEM;
+    SFGAOF attributes{};
+    return item && SUCCEEDED(item->GetAttributes(folder | SFGAO_STREAM, &attributes)) &&
+           attributes == folder;
+}
+
+// The normal Open action navigates into folders. Keep that behavior and offer
+// an explicit way to accept a folder in the same native dialog.
+class TargetDialogEvents final :
+    public RuntimeClass<RuntimeClassFlags<ClassicCom>, IFileDialogEvents, IFileDialogControlEvents> {
+public:
+    IFACEMETHODIMP OnButtonClicked(IFileDialogCustomize* controls, DWORD id) override {
+        if (id != kChooseFolderButton) return S_OK;
+
+        ComPtr<IFileDialog> dialog;
+        HRESULT result = controls->QueryInterface(IID_PPV_ARGS(dialog.GetAddressOf()));
+        if (FAILED(result)) return result;
+
+        folder_ = GetFolderTarget(dialog.Get());
+        if (!folder_) return S_OK;
+        result = dialog->Close(S_OK);
+        if (FAILED(result)) folder_.Reset();
+        return result;
+    }
+
+    IFACEMETHODIMP OnFolderChange(IFileDialog* dialog) override { return UpdateFolderButton(dialog); }
+    IFACEMETHODIMP OnSelectionChange(IFileDialog* dialog) override { return UpdateFolderButton(dialog); }
+    IFACEMETHODIMP OnFileOk(IFileDialog*) override { return S_OK; }
+    IFACEMETHODIMP OnFolderChanging(IFileDialog*, IShellItem*) override { return S_OK; }
+    IFACEMETHODIMP OnShareViolation(IFileDialog*, IShellItem*, FDE_SHAREVIOLATION_RESPONSE* response) override {
+        *response = FDESVR_DEFAULT;
+        return S_OK;
+    }
+    IFACEMETHODIMP OnTypeChange(IFileDialog*) override { return S_OK; }
+    IFACEMETHODIMP OnOverwrite(IFileDialog*, IShellItem*, FDE_OVERWRITE_RESPONSE* response) override {
+        *response = FDEOR_DEFAULT;
+        return S_OK;
+    }
+    IFACEMETHODIMP OnItemSelected(IFileDialogCustomize*, DWORD, DWORD) override { return S_OK; }
+    IFACEMETHODIMP OnCheckButtonToggled(IFileDialogCustomize*, DWORD, BOOL) override { return S_OK; }
+    IFACEMETHODIMP OnControlActivating(IFileDialogCustomize*, DWORD) override { return S_OK; }
+
+    const ComPtr<IShellItem>& folder() const { return folder_; }
+
+private:
+    static ComPtr<IShellItem> GetFolderTarget(IFileDialog* dialog) {
+        ComPtr<IShellItem> item;
+        if (SUCCEEDED(dialog->GetCurrentSelection(item.GetAddressOf())) && IsFileSystemDirectory(item.Get())) {
+            return item;
+        }
+        if (SUCCEEDED(dialog->GetFolder(item.ReleaseAndGetAddressOf())) && IsFileSystemDirectory(item.Get())) {
+            return item;
+        }
+        return {};
+    }
+
+    static HRESULT UpdateFolderButton(IFileDialog* dialog) {
+        ComPtr<IFileDialogCustomize> controls;
+        const HRESULT result = dialog->QueryInterface(IID_PPV_ARGS(controls.GetAddressOf()));
+        if (FAILED(result)) return result;
+        return controls->SetControlState(kChooseFolderButton,
+            GetFolderTarget(dialog) ? CDCS_ENABLEDVISIBLE : CDCS_VISIBLE);
+    }
+
+    ComPtr<IShellItem> folder_;
+};
+
+bool SetTargetDialogFolder(IFileDialog* dialog, std::filesystem::path folder) {
+    if (folder.empty()) return false;
+    ComPtr<IShellItem> item;
+    const HRESULT result = ::SHCreateItemFromParsingName(folder.make_preferred().c_str(), nullptr,
+        IID_PPV_ARGS(item.GetAddressOf()));
+    return SUCCEEDED(result) && SUCCEEDED(dialog->SetFolder(item.Get()));
+}
+
+HRESULT ChooseTarget(HWND owner, const std::wstring& root, const std::wstring& previous_target,
+                     std::wstring& path) {
+    ComPtr<IFileOpenDialog> dialog;
+    HRESULT hr = ::CoCreateInstance(__uuidof(FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(dialog.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+
+    FILEOPENDIALOGOPTIONS options{};
+    if (FAILED(hr = dialog->GetOptions(&options))) return hr;
+    options |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR;
+    if (FAILED(hr = dialog->SetOptions(options))) return hr;
+    if (FAILED(hr = dialog->SetTitle(L"打开转录文件或文件夹"))) return hr;
+
+    auto initial_folder = std::filesystem::path(previous_target);
+    std::error_code error;
+    if (std::filesystem::is_regular_file(initial_folder, error)) initial_folder = initial_folder.parent_path();
+    // SetFolder uses this path even after Windows has saved the last visited folder.
+    if (!SetTargetDialogFolder(dialog.Get(), initial_folder)) SetTargetDialogFolder(dialog.Get(), root);
+
+    ComPtr<IFileDialogCustomize> controls;
+    if (FAILED(hr = dialog.As(&controls))) return hr;
+    if (FAILED(hr = controls->AddPushButton(kChooseFolderButton, L"使用文件夹"))) return hr;
+    if (FAILED(hr = controls->MakeProminent(kChooseFolderButton))) return hr;
+
+    const auto events = Microsoft::WRL::Make<TargetDialogEvents>();
+    if (!events) return E_OUTOFMEMORY;
+    DWORD cookie{};
+    if (FAILED(hr = dialog->Advise(events.Get(), &cookie))) return hr;
+    hr = dialog->Show(owner);
+    dialog->Unadvise(cookie);
+    if (FAILED(hr)) return hr;
+
+    ComPtr<IShellItem> item = events->folder();
+    if (!item && FAILED(hr = dialog->GetResult(item.GetAddressOf()))) return hr;
+    PWSTR value = nullptr;
+    hr = item->GetDisplayName(SIGDN_FILESYSPATH, &value);
+    std::unique_ptr<wchar_t, decltype(&::CoTaskMemFree)> text(value, ::CoTaskMemFree);
+    if (SUCCEEDED(hr) && text) path = text.get();
+    return hr;
+}
+
+std::wstring ResolveTarget(std::wstring input, const std::wstring& working_dir) {
+    const auto first = input.find_first_not_of(L" \t\r\n");
+    if (first == std::wstring::npos) return {};
+    input = input.substr(first, input.find_last_not_of(L" \t\r\n") - first + 1);
+    // Windows Explorer's “Copy as path” includes a pair of double quotes.
+    if (input.size() >= 2 && input.front() == L'"' && input.back() == L'"') {
+        input = input.substr(1, input.size() - 2);
+    }
+    if (input.empty()) return {};
+
+    namespace fs = std::filesystem;
+    fs::path path(input);
+    if (!path.is_absolute() && !working_dir.empty()) path = fs::path(working_dir) / path;
+    std::error_code error;
+    path = fs::absolute(path, error);
+    if (error) return {};
+    const auto status = fs::status(path, error);
+    if (error || (!fs::is_directory(status) && !fs::is_regular_file(status))) return {};
+    return path.native();
+}
+} // namespace
+
+LRESULT CPathEdit::WndProc(UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg != WM_DROPFILES) return CEdit::WndProc(msg, wparam, lparam);
+
+    struct Drop {
+        HDROP handle;
+        ~Drop() { ::DragFinish(handle); }
+    } drop{reinterpret_cast<HDROP>(wparam)};
+    const UINT count = ::DragQueryFileW(drop.handle, 0xFFFFFFFF, nullptr, 0);
+    if (count > 1) {
+        ::MessageBoxW(::GetParent(GetHwnd()), L"请一次拖入一个文件或文件夹。", L"选择转录目标",
+            MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
+    if (count == 1) {
+        const UINT length = ::DragQueryFileW(drop.handle, 0, nullptr, 0);
+        std::wstring path(static_cast<size_t>(length) + 1, L'\0');
+        if (length && ::DragQueryFileW(drop.handle, 0, path.data(), length + 1) == length) {
+            SetWindowText(path.c_str());
+        }
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -49,13 +289,16 @@ void CMainFrame::PreRegisterClass(WNDCLASS& wc) {
     wc.hbrBackground = UiBgBrush();  // 柔和浅灰，替代刺眼的 COLOR_WINDOW
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
     wc.hInstance     = GetModuleHandleW(nullptr);
-    wc.hIcon         = LoadIconW(nullptr, IDI_APPLICATION);  // OnCreate replaces with real icon
+    wc.hIcon         = LoadAppIcon(GetDpiForSystem(), false);
 }
 
 void CMainFrame::PreCreate(CREATESTRUCT& cs) {
     cs.style = WS_OVERLAPPEDWINDOW;
-    cs.cx = 960;
-    cs.cy = 680;
+    const UINT dpi = GetDpiForSystem();
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    cs.cx = std::min(MulDiv(960, dpi, 96), static_cast<int>(work.right - work.left));
+    cs.cy = std::min(MulDiv(660, dpi, 96), static_cast<int>(work.bottom - work.top));
     cs.x  = CW_USEDEFAULT;
     cs.y  = CW_USEDEFAULT;
 }
@@ -70,38 +313,12 @@ int CMainFrame::OnCreate(CREATESTRUCT& cs) {
 
     SetWindowText(L"CapsWriter");
 
-    // Load icon — try bundled icon.ico, fallback to resource, fallback to system.
-    wchar_t exe_path[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
-    std::wstring icon_path = exe_path;
-    size_t slash = icon_path.find_last_of(L"\\/");
-    if (slash != std::wstring::npos) icon_path.resize(slash);
-    icon_path += L"\\assets\\icon.ico";
-
-    HICON hIcon = nullptr;
-    DWORD fa = GetFileAttributesW(icon_path.c_str());
-    if (fa != INVALID_FILE_ATTRIBUTES) {
-        hIcon = static_cast<HICON>(LoadImageW(nullptr, icon_path.c_str(),
-            IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_LOADFROMFILE));
-    }
-    if (!hIcon) hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    if (hIcon) {
-        SetClassLongPtr(GCLP_HICONSM, reinterpret_cast<LONG_PTR>(hIcon));
-        SetClassLongPtr(GCLP_HICON,   reinterpret_cast<LONG_PTR>(hIcon));
-    }
+    SetWindowIcons(GetHwnd(), GetDpiForWindow(GetHwnd()));
 
     CreateBatchPage();
     CreateSettingsPage();
 
-    // 现代字体 — Segoe UI 替代系统默认 MS Shell Dlg，观感立刻现代化。
-    // -13px ≈ 10pt；标题/状态灯用 -15px 半粗体。
-    font_ = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    font_bold_ = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    ApplyFonts();
+    UpdateFonts(GetDpiForWindow(GetHwnd()));
 
     if (auto* pApp = CapsWriterApp::GetInstance()) {
         pApp->SetMsgTarget(GetHwnd());
@@ -136,11 +353,15 @@ void CMainFrame::CreateBatchPage() {
     tab_.InsertItem(1, &tie);
 
     // Row 0.
-    MakeChild(path_edit_, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+    path_edit_.CreateEx(WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
         0, 0, 0, 0, *this, 0);
-    MakeChild(browse_btn_, L"BUTTON", L"打开",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+    path_edit_.SetLimitText(32767);
+    path_edit_.SendMessage(EM_SETCUEBANNER, TRUE,
+        reinterpret_cast<LPARAM>(L"输入、粘贴或拖入文件或文件夹路径"));
+    ::DragAcceptFiles(path_edit_.GetHwnd(), TRUE);
+    MakeChild(browse_btn_, L"BUTTON", L"打开…",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         0, 0, 0, 0, *this, IDC_BROWSE);
     MakeChild(model_label_, L"STATIC", L"模型",
         WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0, *this, 0);
@@ -212,28 +433,42 @@ void CMainFrame::CreateSettingsPage() {
     MakeChild(settings_label_addr_, L"STATIC", L"服务端地址：",
         WS_CHILD | SS_LEFT, 0, 0, 0, 0, *this, 0);
     MakeChild(settings_edit_addr_, L"EDIT", L"",
-        WS_CHILD | WS_BORDER | ES_AUTOHSCROLL, 0,0,0,0,*this,0);
-    settings_edit_addr_.SetWindowText(L"127.0.0.1");
+        WS_CHILD | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 0,0,0,0,*this,0);
+    settings_edit_addr_.LimitText(253);
 
     MakeChild(settings_label_port_, L"STATIC", L"端口：",
         WS_CHILD | SS_LEFT, 0,0,0,0,*this,0);
     MakeChild(settings_edit_port_, L"EDIT", L"",
-        WS_CHILD | WS_BORDER | ES_AUTOHSCROLL | ES_NUMBER, 0,0,0,0,*this,0);
-    settings_edit_port_.SetWindowText(L"6016");
+        WS_CHILD | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL | ES_NUMBER, 0,0,0,0,*this,0);
+    settings_edit_port_.LimitText(5);
 
-    MakeChild(settings_label_threshold_, L"STATIC", L"音量阈值：",
+    MakeChild(settings_label_threshold_, L"STATIC", L"长按阈值（秒）：",
         WS_CHILD | SS_LEFT, 0,0,0,0,*this,0);
     MakeChild(settings_edit_threshold_, L"EDIT", L"",
-        WS_CHILD | WS_BORDER | ES_AUTOHSCROLL, 0,0,0,0,*this,0);
-    settings_edit_threshold_.SetWindowText(L"0.3");
+        WS_CHILD | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 0,0,0,0,*this,0);
+    settings_edit_threshold_.LimitText(16);
 
     MakeChild(settings_label_model_, L"STATIC", L"默认模型：",
         WS_CHILD | SS_LEFT, 0,0,0,0,*this,0);
     MakeChild(settings_cb_model_, L"COMBOBOX", L"",
-        WS_CHILD | WS_BORDER | CBS_DROPDOWNLIST, 0,0,0,0,*this,0);
+        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST, 0,0,0,0,*this,0);
 
     MakeChild(settings_save_btn_, L"BUTTON", L"写入配置",
-        WS_CHILD | BS_PUSHBUTTON, 0,0,0,0,*this,IDC_SETTINGS_SAVE);
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0,0,0,0,*this,IDC_SETTINGS_SAVE);
+    MakeChild(settings_reload_btn_, L"BUTTON", L"重新读取",
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0,0,0,0,*this,IDC_SETTINGS_RELOAD);
+    MakeChild(settings_status_, L"STATIC", L"",
+        WS_CHILD | SS_LEFT | SS_NOPREFIX, 0,0,0,0,*this,0);
+
+    MakeChild(settings_label_close_, L"STATIC", L"关闭窗口时：",
+        WS_CHILD | SS_LEFT, 0,0,0,0,*this,0);
+    MakeChild(settings_cb_close_, WC_COMBOBOXW, L"",
+        WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST, 0,0,0,0,*this,IDC_CLOSE_BEHAVIOR);
+    settings_cb_close_.AddString(L"每次询问");
+    settings_cb_close_.AddString(L"最小化到托盘");
+    settings_cb_close_.AddString(L"退出应用");
+    settings_cb_close_.SetCurSel(CloseChoiceIndex(ReadCloseChoice()));
+    UpdateConfigControls();
 
     // Initially hidden — DoLayout controls visibility via Tab selection.
 }
@@ -243,80 +478,79 @@ void CMainFrame::CreateSettingsPage() {
 // ---------------------------------------------------------------------------
 
 void CMainFrame::DoLayout() {
-    CRect client = GetClientRect();
-    int W = client.Width();
-    int H = client.Height();
+    if (!tab_.GetHwnd()) return;
+    const UINT dpi = GetDpiForWindow(GetHwnd());
+    const CRect client = GetClientRect();
+    const int width = MulDiv(client.Width(), 96, dpi);
+    const int height = MulDiv(client.Height(), 96, dpi);
+    if (width <= 0 || height <= 0) return;
+    const auto px = [dpi](int value) { return MulDiv(value, dpi, 96); };
+    const auto move = [&](Win32xx::CWnd& control, int x, int y, int w, int h) {
+        control.MoveWindow(px(x), px(y), px(w), px(h));
+    };
 
-    // Tab strip at top.
-    int tab_h = 36;
-    tab_.MoveWindow(0, 0, W, tab_h);
+    const int page_top = 36;
+    tab_.SetItemSize(px(104), px(page_top - 4));
+    move(tab_, 0, 0, width, page_top);
+    const int right = width - kMargin;
+    int y = page_top + 22;
 
-    int page_top = tab_h;
-    int y = page_top + 24;
+    const int browse_x = right - 88;
+    move(path_edit_, kMargin, y, browse_x - kMargin - 8, 32);
+    move(browse_btn_, browse_x, y, 88, 32);
+    y += 47;
 
-    // ---- Batch page ----
-    // Row A — 目标路径 + 打开（右侧对齐）。
-    const int btn_w = 92, row_h = 34;
-    int browse_x = W - kMargin - btn_w;
-    path_edit_.MoveWindow(kMargin, y, std::max(120, browse_x - kMargin - 12), row_h);
-    browse_btn_.MoveWindow(browse_x, y, btn_w, row_h);
-    y += row_h + 18;
+    Win32xx::CButton* options[] = { &recursive_cb_, &force_cb_, &split_cb_,
+                                    &hidden_cb_, &start_server_cb_, &stop_server_cb_ };
+    const int columns = width >= 880 ? 6 : 3;
+    const int column_width = (width - 2 * kMargin) / columns;
+    for (int i = 0; i < 6; ++i) {
+        move(*options[i], kMargin + (i % columns) * column_width, y + (i / columns) * 28,
+             column_width, 28);
+    }
+    y += (6 / columns) * 28 + 14;
 
-    // Row B — 选项复选框（等分六列，行高加大到 30）。
-    int per_cb = (W - 2 * kMargin) / 6;
-    recursive_cb_.MoveWindow(kMargin + 0 * per_cb, y, per_cb, 30);
-    force_cb_.MoveWindow(kMargin + 1 * per_cb, y, per_cb, 30);
-    split_cb_.MoveWindow(kMargin + 2 * per_cb, y, per_cb, 30);
-    hidden_cb_.MoveWindow(kMargin + 3 * per_cb, y, per_cb, 30);
-    start_server_cb_.MoveWindow(kMargin + 4 * per_cb, y, per_cb, 30);
-    stop_server_cb_.MoveWindow(kMargin + 5 * per_cb, y, per_cb, 30);
-    y += 30 + 18;
+    const int model_x = kMargin + 48;
+    const int log_x = right - 128;
+    const int refresh_x = std::min(model_x + 228, log_x - 134);
+    move(model_label_, kMargin, y + 4, 42, 24);
+    move(model_cb_, model_x, y, refresh_x - model_x - 8, 160);
+    move(model_refresh_btn_, refresh_x, y, 68, 30);
+    move(log_label_, log_x - 48, y + 4, 42, 24);
+    move(log_level_cb_, log_x, y, 128, 150);
+    y += 46;
 
-    // Row C — 模型（左）+ 日志级别（右）。带小标签，语义更清晰。
-    int label_w = 46;
-    model_label_.MoveWindow(kMargin, y + 6, label_w, 24);
-    model_cb_.MoveWindow(kMargin + label_w + 6, y, 240, 34);
-    model_refresh_btn_.MoveWindow(kMargin + label_w + 6 + 252, y, 76, 34);
-    int log_cb_w = 150;
-    int log_cb_x = W - kMargin - log_cb_w;
-    log_label_.MoveWindow(log_cb_x - label_w - 6, y + 6, label_w, 24);
-    log_level_cb_.MoveWindow(log_cb_x, y, log_cb_w, 34);
-    y += 34 + 22;
+    move(start_btn_, kMargin, y, 108, 36);
+    move(stop_btn_, kMargin + 116, y, 108, 36);
+    move(lamp_static_, kMargin + 240, y + 8, 24, 24);
+    const int status_x = kMargin + 265;
+    const int progress_x = status_x + 174;
+    move(header_text_, status_x, y + 7, 168, 26);
+    move(progress_bar_, progress_x, y + 11, right - progress_x, 14);
+    y += 49;
 
-    // Row D — 操作区：开始/停止 + 状态灯 + 标题 + 进度条。
-    start_btn_.MoveWindow(kMargin, y, 140, 40);
-    stop_btn_.MoveWindow(kMargin + 152, y, 140, 40);
-    int lamp_x = kMargin + 152 + 140 + 18;
-    lamp_static_.MoveWindow(lamp_x, y + 8, 36, 26);
-    int header_x = lamp_x + 50;
-    header_text_.MoveWindow(header_x, y + 8, 230, 26);
-    int progress_x = header_x + 242;
-    int progress_w = W - kMargin - progress_x;
-    if (progress_w > 60) progress_bar_.MoveWindow(progress_x, y + 10, progress_w, 24);
-    else header_text_.MoveWindow(header_x, y + 8, std::max(80, W - kMargin - header_x), 26);
-    y += 40 + 20;
-
-    // 日志视图 — 占满剩余空间。
-    int log_h = H - y - kMargin;
-    if (log_h < 60) log_h = 60;
-    log_view_.MoveWindow(kMargin, y, std::max(200, W - 2 * kMargin), log_h);
-    log_view_.SetColumnWidth(0, std::max(180, W - 2 * kMargin - 24));
+    move(log_view_, kMargin, y, width - 2 * kMargin, std::max(60, height - y - kMargin));
+    log_view_.SetColumnWidth(0, px(width - 2 * kMargin - 20));
 
     // ---- Settings page ----
     int label_sw = 120, field_sw = 300, gap_y = 56;
     int sy = page_top + 32;
     auto settings_row = [&](Win32xx::CStatic& label, Win32xx::CWnd& field, int field_h) {
-        label.MoveWindow(kMargin, sy + 4, label_sw, 26);
-        field.MoveWindow(kMargin + label_sw + 12, sy, field_sw, field_h);
+        move(label, kMargin, sy + 4, label_sw, 26);
+        move(field, kMargin + label_sw + 12, sy, field_sw, field_h);
         sy += gap_y;
     };
     settings_row(settings_label_addr_, settings_edit_addr_, 30);
     settings_row(settings_label_port_, settings_edit_port_, 30);
     settings_row(settings_label_threshold_, settings_edit_threshold_, 30);
-    settings_label_model_.MoveWindow(kMargin, sy + 4, label_sw, 26);
-    settings_cb_model_.MoveWindow(kMargin + label_sw + 12, sy, field_sw, 34);
+    move(settings_label_model_, kMargin, sy + 4, label_sw, 26);
+    move(settings_cb_model_, kMargin + label_sw + 12, sy, field_sw, 164);
     sy += gap_y + 8;
-    settings_save_btn_.MoveWindow(kMargin + label_sw + 12, sy, 140, 40);
+    move(settings_save_btn_, kMargin + label_sw + 12, sy, 140, 40);
+    move(settings_reload_btn_, kMargin + label_sw + 164, sy, 140, 40);
+    sy += gap_y;
+    settings_row(settings_label_close_, settings_cb_close_, 144);
+    move(settings_status_, kMargin, sy - 12, width - 2 * kMargin, 44);
 
     // NOTE: combo contents are managed by SyncModelCombos(), not layout —
     // repopulating here used to reset the selection on every resize.
@@ -365,6 +599,10 @@ void CMainFrame::ApplyTabVisibility() {
     settings_label_model_.ShowWindow(hide);
     settings_cb_model_.ShowWindow(hide);
     settings_save_btn_.ShowWindow(hide);
+    settings_reload_btn_.ShowWindow(hide);
+    settings_status_.ShowWindow(hide);
+    settings_label_close_.ShowWindow(hide);
+    settings_cb_close_.ShowWindow(hide);
 }
 
 // ---------------------------------------------------------------------------
@@ -382,7 +620,7 @@ void CMainFrame::SetLamp(Lamp color) {
 
 LRESULT CMainFrame::OnSize(UINT msg, WPARAM wparam, LPARAM lparam) {
     LRESULT r = CWnd::OnSize(msg, wparam, lparam);
-    DoLayout();
+    if (wparam != SIZE_MINIMIZED) DoLayout();
     return r;
 }
 
@@ -391,11 +629,45 @@ LRESULT CMainFrame::OnSize(UINT msg, WPARAM wparam, LPARAM lparam) {
 // ---------------------------------------------------------------------------
 
 void CMainFrame::OnClose() {
-    if (auto* pApp = CapsWriterApp::GetInstance()) pApp->DetachTray();
-    CWnd::OnClose();
+    if (close_prompt_open_) return;
+    const auto saved = ReadCloseChoice();
+    std::optional<ClosePrompt> prompt;
+    if (!saved) {
+        close_prompt_open_ = true;
+        prompt = PromptForClose(GetHwnd());
+        close_prompt_open_ = false;
+    }
+
+    const auto resolution = resolve_close(saved, prompt);
+    if (resolution == CloseResolution::Stay) return;
+    if (resolution == CloseResolution::Tray) {
+        auto* app = CapsWriterApp::GetInstance();
+        if (app && (!app->tray() || !app->tray()->created())) app->AttachTray(GetHwnd());
+        if (!app || !app->tray() || !app->tray()->created()) {
+            ::MessageBoxW(GetHwnd(), L"托盘图标暂时不可用，窗口已保留。",
+                          L"CapsWriter", MB_OK | MB_ICONWARNING);
+            return;
+        }
+    }
+
+    if (prompt && prompt->remember) {
+        const int choice = CloseChoiceIndex(prompt->choice);
+        if (WriteCloseChoice(static_cast<DWORD>(choice))) settings_cb_close_.SetCurSel(choice);
+        else ::MessageBoxW(GetHwnd(), L"未能保存关闭偏好，下次关闭时会再次询问。",
+                          L"CapsWriter", MB_OK | MB_ICONWARNING);
+    }
+    if (resolution == CloseResolution::Tray) ShowWindow(SW_HIDE);
+    else CWnd::OnClose();
 }
 
 void CMainFrame::OnDestroy() {
+    KillTimer(kConfigTimerId);
+    if (auto* app = CapsWriterApp::GetInstance()) app->Shutdown();
+    MSG pending{};
+    while (PeekMessageW(&pending, GetHwnd(), CapsWriterApp::WM_APP_LOG,
+                       CapsWriterApp::WM_APP_LOG, PM_REMOVE)) {
+        delete reinterpret_cast<std::string*>(pending.wParam);
+    }
     KillTimer(kModelRefreshTimerId);
     if (font_)      { DeleteObject(font_); font_ = nullptr; }
     if (font_bold_) { DeleteObject(font_bold_); font_bold_ = nullptr; }
@@ -411,8 +683,17 @@ BOOL CMainFrame::OnCommand(WPARAM wparam, LPARAM lparam) {
     UINT cmd = LOWORD(wparam);
     switch (cmd) {
     case IDC_BROWSE: {
-        Win32xx::CFileDialog dlg(TRUE, L"", L"", OFN_FILEMUSTEXIST | OFN_HIDEREADONLY, L"All Files (*.*)|*.*||");
-        if (dlg.DoModal(GetHwnd()) == IDOK) path_edit_.SetWindowText(dlg.GetPathName());
+        const auto* app = CapsWriterApp::GetInstance();
+        const std::wstring root = app ? app->paths().root_dir : std::wstring{};
+        const auto previous_target = ResolveTarget(path_edit_.GetWindowText().GetString(), root);
+        std::wstring path;
+        const auto result = ChooseTarget(GetHwnd(), root, previous_target, path);
+        if (SUCCEEDED(result) && !path.empty()) {
+            path_edit_.SetWindowText(path.c_str());
+        } else if (FAILED(result) && result != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+            ::MessageBoxW(GetHwnd(), L"无法打开选择窗口。可直接输入或拖入路径。", L"选择转录目标",
+                MB_OK | MB_ICONWARNING);
+        }
         return TRUE;
     }
     case IDC_REFRESH_MODEL:
@@ -422,9 +703,16 @@ BOOL CMainFrame::OnCommand(WPARAM wparam, LPARAM lparam) {
 
     case IDC_START: {
         auto* pApp = CapsWriterApp::GetInstance();
-        if (!pApp) return TRUE;
+        if (!pApp || batch_running_ || config_saving_) return TRUE;
         CStringW target_str = path_edit_.GetWindowText();
-        std::wstring target = target_str.GetString();
+        std::wstring target = ResolveTarget(target_str.GetString(), pApp->paths().root_dir);
+        if (target.empty()) {
+            ::MessageBoxW(GetHwnd(), L"请输入或选择一个可访问的文件或文件夹路径。", L"检查转录路径",
+                MB_OK | MB_ICONWARNING);
+            path_edit_.SetFocus();
+            path_edit_.SetSel(0, -1);
+            return TRUE;
+        }
 
         // 以当前下拉框选中项为准（combo_ids_ 与下拉框内容一一对应）。
         int sel = model_cb_.GetCurSel();
@@ -432,7 +720,6 @@ BOOL CMainFrame::OnCommand(WPARAM wparam, LPARAM lparam) {
         if (sel >= 0 && static_cast<size_t>(sel) < combo_ids_.size())
             model_w = combo_ids_[sel];
         selected_model_id_ = model_w;
-        std::string model_id(model_w.begin(), model_w.end());  // 模型 ID 均为 ASCII
 
         bool recursive    = (recursive_cb_.GetCheck() == BST_CHECKED);
         bool split_long   = (split_cb_.GetCheck() == BST_CHECKED);
@@ -441,27 +728,250 @@ BOOL CMainFrame::OnCommand(WPARAM wparam, LPARAM lparam) {
         bool start_server = (start_server_cb_.GetCheck() == BST_CHECKED);
         bool stop_server  = (stop_server_cb_.GetCheck() == BST_CHECKED);
 
-        pApp->StartBatch(target, model_id, recursive, split_long, force,
+        pApp->StartBatch(target, model_w, recursive, split_long, force,
                          hidden, start_server, stop_server);
         UpdateButtonStates(true);
+        SetLamp(Lamp::Yellow);
+        batch_stopping_ = false;
+        batch_total_ = batch_current_ = 0;
+        progress_bar_.SetPos(0);
+        header_text_.SetWindowText(L"正在准备转录");
         return TRUE;
     }
     case IDC_STOP:
+        batch_stopping_ = true;
+        stop_btn_.EnableWindow(FALSE);
+        header_text_.SetWindowText(L"正在停止");
         if (auto* pApp = CapsWriterApp::GetInstance()) pApp->StopBatch();
-        UpdateButtonStates(false);
         return TRUE;
 
     case IDC_SETTINGS_SAVE:
-        // Settings save — read values from form, write via ConfigBridge (future).
-        ::MessageBoxW(nullptr, L"写入配置 (ConfigBridge 待实现)", L"设置", MB_OK);
+        SaveSettings();
         return TRUE;
 
-    case TRY_SHOW_WINDOW:   ShowWindow(SW_SHOW); SetForegroundWindow(); return TRUE;
-    case TRY_EXIT:          Close(); return TRUE;
-    case TRY_OPEN_LOG:      if (auto* p = CapsWriterApp::GetInstance()) p->OpenLogDir(); return TRUE;
-    case TRY_OPEN_HOTWORDS: if (auto* p = CapsWriterApp::GetInstance()) p->OpenHotwordsFile(); return TRUE;
+    case IDC_SETTINGS_RELOAD:
+        BeginConfigOperation(std::nullopt);
+        return TRUE;
+
+    case IDC_CLOSE_BEHAVIOR:
+        if (HIWORD(wparam) == CBN_SELCHANGE) {
+            const int choice = settings_cb_close_.GetCurSel();
+            if (choice != CB_ERR && !WriteCloseChoice(static_cast<DWORD>(choice))) {
+                settings_cb_close_.SetCurSel(CloseChoiceIndex(ReadCloseChoice()));
+                ::MessageBoxW(GetHwnd(), L"未能保存关闭偏好。", L"CapsWriter", MB_OK | MB_ICONWARNING);
+            }
+        }
+        return TRUE;
+
+    case TrayMenu::kShowMain:
+        tab_.SetCurSel(0);
+        ApplyTabVisibility();
+        ShowWindow(IsIconic() ? SW_RESTORE : SW_SHOW);
+        SetForegroundWindow();
+        return TRUE;
+    case TrayMenu::kAbout: {
+        TASKDIALOGCONFIG dialog{};
+        dialog.cbSize = sizeof(dialog);
+        dialog.hwndParent = IsWindowVisible() ? GetHwnd() : nullptr;
+        dialog.dwFlags = TDF_USE_HICON_MAIN | TDF_ALLOW_DIALOG_CANCELLATION;
+        dialog.hMainIcon = LoadAppIcon(GetDpiForWindow(GetHwnd()), false);
+        dialog.dwCommonButtons = TDCBF_CLOSE_BUTTON;
+        dialog.pszWindowTitle = L"关于 CapsWriter";
+        dialog.pszMainInstruction = L"CapsWriter " CAPSWRITER_VERSION_WSTRING;
+        dialog.pszContent = L"离线批量转录音视频。实时听写由 Windows 版 CapsWriter 客户端提供。";
+        TaskDialogIndirect(&dialog, nullptr, nullptr, nullptr);
+        return TRUE;
+    }
+    case TrayMenu::kOpenLogs:
+        if (auto* app = CapsWriterApp::GetInstance(); app && !app->OpenLogDir(GetHwnd())) {
+            ::MessageBoxW(GetHwnd(), L"无法打开日志目录，请检查安装目录是否可写。",
+                          L"CapsWriter", MB_OK | MB_ICONWARNING);
+        }
+        return TRUE;
+    case TrayMenu::kOpenHotwords:
+        if (auto* app = CapsWriterApp::GetInstance(); app && !app->OpenHotwordsFile(GetHwnd())) {
+            ::MessageBoxW(GetHwnd(), L"无法打开安装目录中的 hot.txt，请检查文件和默认文本编辑器。",
+                          L"CapsWriter", MB_OK | MB_ICONWARNING);
+        }
+        return TRUE;
+    case TrayMenu::kAskOnClose:
+        if (WriteCloseChoice(kAskOnClose)) settings_cb_close_.SetCurSel(kAskOnClose);
+        else ::MessageBoxW(GetHwnd(), L"未能保存关闭偏好。", L"CapsWriter", MB_OK | MB_ICONWARNING);
+        return TRUE;
+    case TrayMenu::kQuit:
+        if (!close_prompt_open_) CWnd::OnClose();
+        return TRUE;
     }
     return CWnd::OnCommand(wparam, lparam);
+}
+
+// ---------------------------------------------------------------------------
+// Configuration form.
+// ---------------------------------------------------------------------------
+
+void CMainFrame::BeginConfigOperation(std::optional<ConfigFields> edited) {
+    auto* app = CapsWriterApp::GetInstance();
+    if (!app || config_operation_.valid()) return;
+    const auto& paths = app->paths();
+    ConfigBridge bridge(paths.root_dir, paths.config_exe, paths.use_python_for_config);
+    config_requested_ = true;
+    config_saving_ = edited.has_value();
+    if (!SetTimer(kConfigTimerId, 75, nullptr)) {
+        config_saving_ = false;
+        settings_status_.SetWindowText(L"无法启动配置任务。请重试。");
+        return;
+    }
+    try {
+        config_operation_ = std::async(std::launch::async,
+            [bridge = std::move(bridge), original = config_fields_, edited = std::move(edited)] {
+                if (original && edited) return bridge.ApplyConfig(*original, *edited);
+                return bridge.DumpConfig();
+            });
+    } catch (const std::system_error&) {
+        KillTimer(kConfigTimerId);
+        config_saving_ = false;
+        settings_status_.SetWindowText(L"无法启动配置任务。请重试。");
+        return;
+    }
+    settings_status_.SetWindowText(config_saving_ ? L"正在写入配置…" : L"正在读取配置…");
+    UpdateConfigControls();
+}
+
+void CMainFrame::PollConfigOperation() {
+    if (!config_operation_.valid() || config_operation_.wait_for(std::chrono::seconds(0))
+                                      != std::future_status::ready) return;
+    KillTimer(kConfigTimerId);
+    const bool saved = config_saving_;
+    config_saving_ = false;
+    ConfigResult result;
+    try {
+        result = config_operation_.get();
+    } catch (const std::exception&) {
+        result.error = L"配置工具运行失败。请重试。";
+    }
+    if (!result.fields) {
+        if (!saved) config_fields_.reset();
+        settings_status_.SetWindowText(result.error.c_str());
+        UpdateConfigControls();
+        return;
+    }
+
+    const bool model_changed = config_fields_ && (config_fields_->model != result.fields->model ||
+        config_fields_->qwen_variant != result.fields->qwen_variant);
+    config_fields_ = std::move(result.fields);
+    settings_edit_addr_.SetWindowText(config_fields_->address.c_str());
+    settings_edit_port_.SetWindowText(config_fields_->port.c_str());
+    settings_edit_threshold_.SetWindowText(config_fields_->threshold.c_str());
+    settings_cb_model_.SetCurSel(0);
+    if (model_changed) {
+        model_cb_.SetCurSel(-1);
+        selected_model_id_.clear();
+    }
+    if (saved) {
+        if (auto* app = CapsWriterApp::GetInstance()) app->RefreshModels();
+        SyncModelCombos();
+        settings_status_.SetWindowText(L"配置已写入。连接与按键设置在客户端下次启动后生效。");
+    } else {
+        SyncSettingsModels();
+        settings_status_.SetWindowText(L"连接与按键设置在客户端下次启动后生效。");
+    }
+    UpdateConfigControls();
+}
+
+void CMainFrame::UpdateConfigControls() {
+    const bool editable = config_fields_.has_value() && !config_operation_.valid();
+    settings_edit_addr_.EnableWindow(editable);
+    settings_edit_port_.EnableWindow(editable);
+    settings_edit_threshold_.EnableWindow(editable);
+    settings_cb_model_.EnableWindow(editable && settings_model_ids_.size() > 1);
+    settings_save_btn_.EnableWindow(editable && !batch_running_);
+    settings_reload_btn_.EnableWindow(!config_operation_.valid());
+    start_btn_.EnableWindow(!batch_running_ && !config_saving_);
+}
+
+void CMainFrame::SaveSettings() {
+    if (!config_fields_ || config_operation_.valid() || batch_running_) return;
+    auto edited = *config_fields_;
+    edited.address = settings_edit_addr_.GetWindowText().GetString();
+    edited.port = settings_edit_port_.GetWindowText().GetString();
+    edited.threshold = settings_edit_threshold_.GetWindowText().GetString();
+    if (edited.address.empty() || edited.address.find_first_of(L" \t\r\n") != std::wstring::npos) {
+        settings_status_.SetWindowText(L"请输入有效的服务端地址。");
+        settings_edit_addr_.SetFocus();
+        return;
+    }
+
+    auto ascii = [](std::wstring_view value) {
+        std::string result;
+        result.reserve(value.size());
+        for (wchar_t ch : value) result.push_back(ch <= 0x7f ? static_cast<char>(ch) : '\0');
+        return result;
+    };
+    const auto port = ascii(edited.port);
+    unsigned int port_number = 0;
+    const auto port_parse = std::from_chars(port.data(), port.data() + port.size(), port_number);
+    if (port_parse.ec != std::errc{} || port_parse.ptr != port.data() + port.size()
+        || port_number == 0 || port_number > 65535) {
+        settings_status_.SetWindowText(L"端口必须在 1 到 65535 之间。");
+        settings_edit_port_.SetFocus();
+        return;
+    }
+
+    const auto threshold = ascii(edited.threshold);
+    double seconds = 0;
+    const auto threshold_parse = std::from_chars(threshold.data(), threshold.data() + threshold.size(), seconds);
+    if (threshold_parse.ec != std::errc{} || threshold_parse.ptr != threshold.data() + threshold.size()
+        || !std::isfinite(seconds) || seconds < 0) {
+        settings_status_.SetWindowText(L"长按阈值必须为非负秒数，例如 0.3。");
+        settings_edit_threshold_.SetFocus();
+        return;
+    }
+
+    const int index = settings_cb_model_.GetCurSel();
+    if (index > 0 && static_cast<size_t>(index) < settings_model_ids_.size()) {
+        const auto& selected = settings_model_ids_[index];
+        const auto separator = selected.find(L':');
+        edited.model = selected.substr(0, separator);
+        if (separator != std::wstring::npos && !edited.qwen_variant.empty())
+            edited.qwen_variant = selected.substr(separator + 1);
+    }
+    BeginConfigOperation(std::move(edited));
+}
+
+void CMainFrame::SyncSettingsModels() {
+    std::wstring selected;
+    const int previous = settings_cb_model_.GetCurSel();
+    if (previous > 0 && static_cast<size_t>(previous) < settings_model_ids_.size())
+        selected = settings_model_ids_[previous];
+    settings_cb_model_.ResetContent();
+    settings_model_ids_.clear();
+    if (!config_fields_) return;
+
+    auto display = config_fields_->model;
+    if (display == L"qwen_asr" && !config_fields_->qwen_variant.empty())
+        display += L" / " + config_fields_->qwen_variant;
+    if (auto* app = CapsWriterApp::GetInstance()) {
+        for (const auto& [id, label] : app->current_models) {
+            if (id == config_fields_->model || (config_fields_->model == L"qwen_asr"
+                && id == L"qwen_asr:" + config_fields_->qwen_variant)) {
+                display = label;
+                break;
+            }
+        }
+    }
+    settings_cb_model_.AddString((L"当前配置  ·  " + display).c_str());
+    settings_model_ids_.emplace_back();
+    int index = 0;
+    if (auto* app = CapsWriterApp::GetInstance()) {
+        for (const auto& [id, label] : app->current_models) {
+            int inserted = settings_cb_model_.AddString(label.c_str());
+            if (inserted == CB_ERR || inserted == CB_ERRSPACE) continue;
+            settings_model_ids_.push_back(id);
+            if (id == selected) index = inserted;
+        }
+    }
+    settings_cb_model_.SetCurSel(index);
+    UpdateConfigControls();
 }
 
 // ---------------------------------------------------------------------------
@@ -472,6 +982,7 @@ LRESULT CMainFrame::OnNotify(WPARAM wparam, LPARAM lparam) {
     auto* pNMH = reinterpret_cast<NMHDR*>(lparam);
     if (pNMH && pNMH->code == TCN_SELCHANGE) {
         ApplyTabVisibility();
+        if (tab_.GetCurSel() == 1 && !config_requested_) BeginConfigOperation(std::nullopt);
         ::InvalidateRect(GetHwnd(), nullptr, TRUE);
         return 1;  // handled
     }
@@ -484,6 +995,26 @@ LRESULT CMainFrame::OnNotify(WPARAM wparam, LPARAM lparam) {
 
 LRESULT CMainFrame::WndProc(UINT msg, WPARAM wparam, LPARAM lparam) {
     try {
+        if (msg == WM_GETMINMAXINFO) {
+            const UINT dpi = GetDpiForWindow(GetHwnd());
+            RECT min_frame{0, 0, MulDiv(620, dpi, 96), MulDiv(455, dpi, 96)};
+            AdjustWindowRectExForDpi(&min_frame, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+            auto* bounds = reinterpret_cast<MINMAXINFO*>(lparam);
+            bounds->ptMinTrackSize = { min_frame.right - min_frame.left,
+                                       min_frame.bottom - min_frame.top };
+            return 0;
+        }
+        if (msg == WM_DPICHANGED) {
+            const UINT dpi = LOWORD(wparam);
+            const auto* suggested = reinterpret_cast<const RECT*>(lparam);
+            UpdateFonts(dpi);
+            SetWindowIcons(GetHwnd(), dpi);
+            ::SetWindowPos(GetHwnd(), nullptr, suggested->left, suggested->top,
+                suggested->right - suggested->left, suggested->bottom - suggested->top,
+                SWP_NOACTIVATE | SWP_NOZORDER);
+            DoLayout();
+            return 0;
+        }
         // 统一控件配色 — 灰底 + 深灰文字；状态灯单独着色。
         // （Win32++ 会先把 WM_CTLCOLOR* 反射给子控件、CStatic 不处理才回落默认，
         //  故在父窗口这里直接拦截，保证所有 STATIC/BUTTON 一次配齐。）
@@ -509,7 +1040,19 @@ LRESULT CMainFrame::WndProc(UINT msg, WPARAM wparam, LPARAM lparam) {
             HandleModelRefreshTimer();
             return 0;
         }
+        if (msg == WM_TIMER && wparam == kConfigTimerId) {
+            PollConfigOperation();
+            return 0;
+        }
         if (auto* pApp = CapsWriterApp::GetInstance()) {
+            if (kTaskbarCreated && msg == kTaskbarCreated) {
+                pApp->DetachTray();
+                pApp->AttachTray(GetHwnd());
+                if ((!pApp->tray() || !pApp->tray()->created()) && !IsWindowVisible()) {
+                    ShowWindow(SW_SHOW);
+                }
+                return 0;
+            }
             if (auto* tray = pApp->tray(); tray && msg == tray->callback_message()) {
                 return HandleTrayMessage(wparam, lparam);
             }
@@ -528,31 +1071,26 @@ LRESULT CMainFrame::WndProc(UINT msg, WPARAM wparam, LPARAM lparam) {
 // Tray.
 // ---------------------------------------------------------------------------
 
-LRESULT CMainFrame::HandleTrayMessage(WPARAM, LPARAM lparam) {
-    UINT ev = LOWORD(lparam);
-    if (ev == WM_LBUTTONDBLCLK) {
-        if (IsWindowVisible()) ShowWindow(SW_HIDE);
-        else { ShowWindow(SW_SHOW); SetForegroundWindow(); }
-    } else if (ev == WM_RBUTTONUP) {
-        ShowTrayMenu();
+LRESULT CMainFrame::HandleTrayMessage(WPARAM wparam, LPARAM lparam) {
+    auto* app = CapsWriterApp::GetInstance();
+    if (!app || !app->tray()) return 0;
+
+    const bool modern = app->tray()->version_four();
+    const UINT event = LOWORD(lparam);
+    if (event == NIN_SELECT || event == NIN_KEYSELECT || (!modern && event == WM_LBUTTONUP)) {
+        OnCommand(TrayMenu::kShowMain, 0);
+    } else if ((modern && event == WM_CONTEXTMENU) || (!modern && event == WM_RBUTTONUP)) {
+        POINT anchor{GET_X_LPARAM(wparam), GET_Y_LPARAM(wparam)};
+        if (!modern || (anchor.x == -1 && anchor.y == -1)) GetCursorPos(&anchor);
+        ShowTrayMenu(anchor);
     }
     return 0;
 }
 
-void CMainFrame::ShowTrayMenu() {
-    POINT pt; GetCursorPos(&pt);
-    Win32xx::CMenu menu;
-    menu.CreatePopupMenu();
-    menu.AppendMenu(MF_STRING, TRY_SHOW_WINDOW, L"显示主窗口");
-    menu.AppendMenu(MF_SEPARATOR);
-    menu.AppendMenu(MF_STRING, TRY_OPEN_LOG, L"打开日志目录");
-    menu.AppendMenu(MF_STRING, TRY_OPEN_HOTWORDS, L"打开热词文件");
-    menu.AppendMenu(MF_SEPARATOR);
-    menu.AppendMenu(MF_STRING, TRY_EXIT, L"退出");
-    SetForegroundWindow();
-    int cmd = menu.TrackPopupMenu(TPM_RETURNCMD | TPM_LEFTALIGN, pt.x, pt.y, GetHwnd());
-    if (cmd == TRY_SHOW_WINDOW) { ShowWindow(SW_SHOW); SetForegroundWindow(); }
-    else if (cmd == TRY_EXIT) { Close(); }
+void CMainFrame::ShowTrayMenu(POINT anchor) {
+    if (close_prompt_open_) return;
+    const int cmd = TrayMenu::Show(GetHwnd(), anchor, ReadCloseChoice().has_value());
+    if (cmd) OnCommand(static_cast<WPARAM>(cmd), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -562,39 +1100,24 @@ void CMainFrame::ShowTrayMenu() {
 void CMainFrame::HandleAppMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
     switch (msg) {
     case CapsWriterApp::WM_APP_LOG: {
-        auto* line = reinterpret_cast<std::string*>(wparam);
+        std::unique_ptr<std::string> line(reinterpret_cast<std::string*>(wparam));
         if (!line) return;
         AppendLogLine(*line);
         UpdateProgressFromLog(*line);
-        delete line;
-        break;
-    }
-    case CapsWriterApp::WM_APP_LAMP: {
-        // CapsWriterApp 的约定：1=红, 2=黄, 3=绿（见 StartBatch 内 POST_MSG）。
-        int v = static_cast<int>(wparam);
-        if (v == 1)      SetLamp(Lamp::Red);
-        else if (v == 2) SetLamp(Lamp::Yellow);
-        else             SetLamp(Lamp::Green);
-        break;
-    }
-    case CapsWriterApp::WM_APP_START_BATCH: {
-        // 服务端端口就绪后，从等待线程转回 UI 线程启动批量转录。
-        using BatchParams = std::tuple<std::wstring, std::string, bool, bool, bool, bool, bool, bool>;
-        auto* t = reinterpret_cast<BatchParams*>(lparam);
-        if (t) {
-            auto* pApp = CapsWriterApp::GetInstance();
-            if (pApp) pApp->StartBatch(std::get<0>(*t), std::get<1>(*t),
-                                       std::get<2>(*t), std::get<3>(*t),
-                                       std::get<4>(*t), std::get<5>(*t),
-                                       std::get<6>(*t), std::get<7>(*t));
-            delete t;
-        }
         break;
     }
     case CapsWriterApp::WM_APP_EXIT: {
-        // wparam: 0 = 服务端进程退出, 1 = 批量转录进程退出。
-        if (wparam == 1) { UpdateButtonStates(false); SetLamp(Lamp::Green); }
-        else             { SetLamp(Lamp::Yellow); }
+        UpdateButtonStates(false);
+        const bool ok = lparam == 0;
+        if (batch_stopping_) {
+            SetLamp(Lamp::Yellow);
+            header_text_.SetWindowText(L"已停止转录");
+        } else {
+            SetLamp(ok ? Lamp::Green : Lamp::Red);
+            header_text_.SetWindowText(ok ? L"已完成" : L"转录失败，请查看日志");
+            if (ok && batch_total_ > 0) progress_bar_.SetPos(1000);
+        }
+        batch_stopping_ = false;
         break;
     }
     case CapsWriterApp::WM_APP_BATCH_STARTED: UpdateButtonStates(true); SetLamp(Lamp::Green); break;
@@ -663,6 +1186,7 @@ void CMainFrame::UpdateProgressFromLog(const std::string& line) {
 void CMainFrame::SyncModelCombos() {
     auto* pApp = CapsWriterApp::GetInstance();
     if (!pApp) return;
+    SyncSettingsModels();
 
     // 保留用户当前选择（按 id 匹配），刷新后尽量不跳变。
     int sel = model_cb_.GetCurSel();
@@ -672,11 +1196,9 @@ void CMainFrame::SyncModelCombos() {
 
     combo_ids_.clear();
     model_cb_.ResetContent();
-    settings_cb_model_.ResetContent();
     for (auto& m : pApp->current_models) {
         combo_ids_.push_back(m.first);
         model_cb_.AddString(m.second.c_str());
-        settings_cb_model_.AddString(m.second.c_str());
     }
     if (combo_ids_.empty()) {
         selected_model_id_.clear();
@@ -696,7 +1218,6 @@ void CMainFrame::SyncModelCombos() {
     if (idx < 0) idx = 0;  // 原选择已不存在 → 默认/优先级第一项
 
     model_cb_.SetCurSel(idx);
-    settings_cb_model_.SetCurSel(idx);
     selected_model_id_ = combo_ids_[idx];
 
     // ComboBox 状态变化后需主动重绘，否则可能没有视觉反馈。
@@ -727,6 +1248,21 @@ void CMainFrame::HandleModelRefreshTimer() {
 // Fonts.
 // ---------------------------------------------------------------------------
 
+void CMainFrame::UpdateFonts(UINT dpi) {
+    const auto make = [dpi](int size, int weight) {
+        return CreateFontW(-MulDiv(size, dpi, 96), 0, 0, 0, weight, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    };
+    const HFONT old_font = font_;
+    const HFONT old_bold = font_bold_;
+    font_ = make(14, FW_NORMAL);
+    font_bold_ = make(15, FW_SEMIBOLD);
+    ApplyFonts();
+    if (old_font) DeleteObject(old_font);
+    if (old_bold) DeleteObject(old_bold);
+}
+
 void CMainFrame::ApplyFonts() {
     // 全部子控件统一切到 Segoe UI，立刻去掉 90 年代的 MS Shell Dlg 观感。
     Win32xx::CWnd* normal[] = {
@@ -737,6 +1273,8 @@ void CMainFrame::ApplyFonts() {
         &settings_label_addr_, &settings_edit_addr_, &settings_label_port_,
         &settings_edit_port_, &settings_label_threshold_, &settings_edit_threshold_,
         &settings_label_model_, &settings_cb_model_, &settings_save_btn_,
+        &settings_reload_btn_, &settings_status_,
+        &settings_label_close_, &settings_cb_close_,
     };
     for (auto* c : normal) {
         if (c->GetHwnd()) c->SendMessage(WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
@@ -752,6 +1290,7 @@ void CMainFrame::ApplyFonts() {
 // ---------------------------------------------------------------------------
 
 void CMainFrame::UpdateButtonStates(bool running) {
-    start_btn_.EnableWindow(!running);
+    batch_running_ = running;
     stop_btn_.EnableWindow(running);
+    UpdateConfigControls();
 }

@@ -19,6 +19,7 @@
 #include <ctime>
 #include <fstream>
 #include <filesystem>
+#include <initializer_list>
 #include <iostream>
 #include <iterator>
 #include <regex>
@@ -238,175 +239,58 @@ std::string iso8601_now() {
 // ---------------------------------------------------------------------------
 
 namespace {
-// Windows 原生目录 — 没有 macOS MLX 量化变体（6bit/4bit/mxfp4），
-// Qwen3-ASR 在 Windows 下按 GGUF 布局只有一个规格目录。
-const wchar_t* kModelCatalog[][2] = {
-    { L"sensevoice",     L"SenseVoice Small" },
-    { L"fun_asr_nano",   L"Fun-ASR Nano" },
-    { L"qwen_asr:1.7b",  L"Qwen3-ASR 1.7B" },
-    { L"qwen_asr:0.6b",  L"Qwen3-ASR 0.6B" },
-    { L"paraformer",     L"Paraformer" },
+struct WindowsModel {
+    const wchar_t* id;
+    const wchar_t* label;
+    const wchar_t* directory;
+    std::initializer_list<const wchar_t*> files;
 };
-constexpr int kModelCatalogSize = static_cast<int>(std::size(kModelCatalog));
 
-bool has_weights_in(const fs::path& dir) {
-    if (!fs::is_directory(dir)) return false;
-    static const wchar_t* kNames[] = {
-        L"model.safetensors", L"model.onnx", L"encoder.onnx",
-        L"model.int8.onnx",
-    };
-    for (auto& name : kNames) {
-        if (fs::exists(dir / name)) return true;
-    }
-    // Nested weight file fallback.
-    std::error_code ec;
-    for (auto& entry : fs::recursive_directory_iterator(dir, ec)) {
-        if (entry.is_regular_file()) {
-            auto name = entry.path().filename().wstring();
-            if (name.find(L"model.safetensors") != std::wstring::npos) return true;
-            if (name.find(L".onnx") != std::wstring::npos) return true;
-        }
-    }
-    return false;
-}
-
-bool directory_has_weights(const fs::path& base, const wchar_t* subfolder) {
-    return has_weights_in(base / subfolder);
-}
-
-// 模型优先级 = 目录顺序（sensevoice → fun_asr_nano → qwen 各规格 → paraformer）。
-// 未知 id 排最后。
-int model_rank(const std::wstring& id) {
-    for (int i = 0; i < kModelCatalogSize; ++i) {
-        if (_wcsicmp(id.c_str(), kModelCatalog[i][0]) == 0) return i;
-    }
-    return 100;
-}
+// Keep the required files aligned with ModelPaths and check_model.py.
+const WindowsModel kWindowsModels[] = {
+    {L"sensevoice", L"SenseVoice Small", L"SenseVoice-Small/Sensevoice-Small-ONNX",
+        {L"SenseVoice-Encoder.fp16.onnx", L"SenseVoice-CTC.fp16.onnx", L"tokenizer.bpe.model"}},
+    {L"fun_asr_nano", L"Fun-ASR Nano", L"Fun-ASR-Nano/Fun-ASR-Nano-GGUF",
+        {L"Fun-ASR-Nano-Encoder-Adaptor.fp16.onnx", L"Fun-ASR-Nano-CTC.fp16.onnx",
+         L"Fun-ASR-Nano-Decoder.q5_k.gguf", L"tokens.txt"}},
+    {L"qwen_asr", L"Qwen3-ASR 1.7B", L"Qwen3-ASR/Qwen3-ASR-1.7B",
+        {L"qwen3_asr_encoder_frontend.onnx", L"qwen3_asr_encoder_backend.onnx", L"qwen3_asr_llm.gguf"}},
+    {L"paraformer", L"Paraformer",
+        L"Paraformer/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-onnx",
+        {L"model.onnx", L"tokens.txt"}},
+};
 } // namespace
 
 std::vector<ModelEntry> installed_model_choices(std::wstring_view root) {
     std::vector<ModelEntry> result;
-    fs::path base(root);
-
-    // Collect all directories under models/ (and models/mlx/ for macOS layout)
-    // that contain weight files — we'll match them to known IDs by name substring.
-    std::vector<fs::path> candidate_dirs;
-    auto scan_dirs = [&](const fs::path& p) {
-        std::error_code ec;
-        if (!fs::is_directory(p, ec)) return;
-        for (auto& entry : fs::directory_iterator(p, ec)) {
-            if (entry.is_directory(ec)) {
-                if (has_weights_in(entry.path())) candidate_dirs.push_back(entry.path());
-            }
-        }
-    };
-    // Windows packaged layout: models/<name>/...
-    scan_dirs(base / L"models");
-    // macOS layout: models/mlx/<name>/...
-    scan_dirs(base / L"models" / L"mlx");
-
-    // Also scan nested once more to catch any model we missed.
-    std::error_code ec2;
-    for (auto& entry : fs::directory_iterator(base / L"models", ec2)) {
-        if (entry.is_directory(ec2) && has_weights_in(entry.path())) {
-            candidate_dirs.push_back(entry.path());
-        }
-    }
-
-    // Deduplicate.
-    std::sort(candidate_dirs.begin(), candidate_dirs.end());
-    candidate_dirs.erase(std::unique(candidate_dirs.begin(), candidate_dirs.end()), candidate_dirs.end());
-
-    // Match each candidate dir to a known model ID.
-    auto to_lower = [](std::wstring s) {
-        std::transform(s.begin(), s.end(), s.begin(),
-            [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
-        return s;
-    };
-
-    for (auto& dir : candidate_dirs) {
-        std::wstring name = to_lower(dir.filename().wstring());
-
-        // SenseVoice variants — matches any dir containing "sensevoice".
-        if (name.find(L"sensevoice") != std::wstring::npos) {
-            result.push_back({ L"sensevoice", L"SenseVoice Small" });
-            continue;
-        }
-        // Fun-ASR variants.
-        if (name.find(L"fun-asr") != std::wstring::npos || name.find(L"fun_asr") != std::wstring::npos) {
-            result.push_back({ L"fun_asr_nano", L"Fun-ASR Nano" });
-            continue;
-        }
-        // Paraformer.
-        if (name.find(L"paraformer") != std::wstring::npos) {
-            result.push_back({ L"paraformer", L"Paraformer" });
-            continue;
-        }
-        // Qwen3-ASR — Windows GGUF 布局（models/Qwen3-ASR/Qwen3-ASR-1.7B），
-        // 按目录名判断规格：含 "0.6" 为 0.6B，否则 1.7B。无 MLX 量化变体。
-        if (name.find(L"qwen3-asr") != std::wstring::npos || name.find(L"qwen_asr") != std::wstring::npos) {
-            std::wstring variant = (name.find(L"0.6") != std::wstring::npos) ? L"0.6b" : L"1.7b";
-
-            std::wstring id = L"qwen_asr:" + variant;
-            // Find display label.
-            std::wstring label = L"Qwen3-ASR";
-            for (int i = 0; i < kModelCatalogSize; ++i) {
-                if (_wcsicmp(id.c_str(), kModelCatalog[i][0]) == 0) {
-                    label = kModelCatalog[i][1];
-                    break;
-                }
-            }
-            result.push_back({ id, label });
-            continue;
-        }
-    }
-
-    // Deduplicate results by id.
-    std::set<std::wstring> seen;
-    std::vector<ModelEntry> deduped;
-    for (auto& e : result) {
-        if (seen.insert(e.id).second) deduped.push_back(std::move(e));
-    }
-
-    // 按目录顺序（优先级）排序，保证默认模型可预期。
-    std::stable_sort(deduped.begin(), deduped.end(),
-        [](const ModelEntry& a, const ModelEntry& b) {
-            return model_rank(a.id) < model_rank(b.id);
+    const auto base = fs::path(root) / L"models";
+    for (const auto& model : kWindowsModels) {
+        const auto dir = base / model.directory;
+        const bool installed = std::all_of(model.files.begin(), model.files.end(), [&](const wchar_t* file) {
+            std::error_code error;
+            const auto path = dir / file;
+            return fs::is_regular_file(path, error) && fs::file_size(path, error) > 0 && !error;
         });
-    return deduped;
+        if (installed) result.push_back({model.id, model.label});
+    }
+    return result;
 }
 
-// ---------------------------------------------------------------------------
-// Default model resolution — mirrors macOS readModelChoice + resolvedAutoVariant:
-// config_server.py 当前选择优先；qwen_asr / qwen_asr:auto 按内存 + 已装目录解析
-// 变体；config 指向的模型不存在时回退到优先级第一项。
-// ---------------------------------------------------------------------------
-
-std::wstring resolve_default_model(std::wstring_view root,
-                                   const std::vector<ModelEntry>& installed,
-                                   uint64_t memory_bytes) {
-    if (installed.empty()) return L"";
-    const std::wstring fallback = installed.front().id;  // 优先级最高项
-
-    auto config = read_file_text(std::wstring(root) + L"/config_server.py");
-    if (!config) return fallback;
-    auto choice = read_model_choice(*config);
-    if (!choice) return fallback;
-
-    std::string id = *choice;
-    // Windows 无 MLX 规格：config 写 auto/缺规格时按内存规则选 1.7b / 0.6b。
-    if (id == "qwen_asr" || id == "qwen_asr:auto" ||
-        id == "qwen_asr:1.7" || id == "qwen_asr:0.6") {
-        const char* variant = memory_bytes >= (uint64_t)16 * 1024 * 1024 * 1024
-                              ? "1.7b" : "0.6b";
-        id = std::string("qwen_asr:") + variant;
+std::wstring resolve_default_model(std::wstring_view root, const std::vector<ModelEntry>& installed) {
+    if (installed.empty()) return {};
+    auto config = read_file_text((fs::path(root) / L"config_server.py").native());
+    if (config) {
+        auto choice = read_model_choice(*config);
+        if (choice) {
+            // The Qwen variant in ServerConfig selects macOS MLX weights only.
+            if (choice->starts_with("qwen_asr:")) *choice = "qwen_asr";
+            const std::wstring id(choice->begin(), choice->end());
+            for (const auto& model : installed) {
+                if (model.id == id) return model.id;
+            }
+        }
     }
-
-    std::wstring wid(id.begin(), id.end());  // 模型 ID 均为 ASCII
-    for (auto& m : installed) {
-        if (_wcsicmp(m.id.c_str(), wid.c_str()) == 0) return m.id;
-    }
-    return fallback;
+    return installed.front().id;
 }
 
 // ---------------------------------------------------------------------------
@@ -534,18 +418,9 @@ std::optional<std::wstring> first_dropped_path(const std::vector<std::wstring>& 
 namespace {
 bool accepts_model(const std::string& model) {
     static const std::set<std::string> kIds = {
-        "sensevoice", "fun_asr_nano", "qwen_asr", "paraformer",
+        "sensevoice", "fun_asr_nano", "qwen_asr", "paraformer", "qwen_asr:1.7b", "qwen_asr:0.6b",
     };
-    if (kIds.count(model)) return true;
-    // Also accept catalog entries with colons (convert wchar_t* to std::string).
-    for (int i = 0; i < kModelCatalogSize; ++i) {
-        const wchar_t* cid_w = kModelCatalog[i][0];
-        // Convert wchar → narrow (ASCII only for model IDs).
-        std::string cid;
-        while (*cid_w) { cid.push_back(static_cast<char>(*cid_w)); ++cid_w; }
-        if (model == cid) return true;
-    }
-    return false;
+    return kIds.contains(model);
 }
 } // namespace
 

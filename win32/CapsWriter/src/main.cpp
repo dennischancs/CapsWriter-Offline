@@ -14,9 +14,6 @@ public:
     CMainFrame m_frame;
 
     virtual BOOL InitInstance() override {
-        // DPI awareness — must be before any window creation.
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-
         // Register Common Controls (tab, progressbar, listview, comboboxex, standard).
         INITCOMMONCONTROLSEX icc = { sizeof(icc),
             ICC_TAB_CLASSES | ICC_PROGRESS_CLASS | ICC_LISTVIEW_CLASSES |
@@ -27,7 +24,7 @@ public:
         CapsWriterApp::SetInstance(&app);
 
         // Resolve backend paths + refresh models.
-        app.ResolveToolPaths();
+        if (!app.ResolveToolPaths()) return FALSE;
         app.RefreshModels();
 
         // Create frame — creates top-level window + sends WM_CREATE (OnCreate).

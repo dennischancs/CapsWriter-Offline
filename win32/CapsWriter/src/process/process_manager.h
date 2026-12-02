@@ -9,6 +9,7 @@
 #include <memory>
 #include <thread>
 #include <atomic>
+#include <vector>
 
 struct ProcessConfig {
     std::wstring exe;          // Path to .exe (or "python.exe" if you use PyInstaller-less).
@@ -16,7 +17,7 @@ struct ProcessConfig {
     std::vector<std::wstring> args;  // argv for the child (exe fills argv[0]; these are 1..n).
 };
 
-// Output line callback — runs on the UI thread; PM schedules it.
+// Callbacks run on worker threads. Callers post UI changes to their window.
 using OutputCb = std::function<void(std::string line)>;
 using ExitCb   = std::function<void(int exit_code)>;
 
@@ -37,7 +38,7 @@ public:
     bool running() const noexcept { return running_.load(); }
     bool exit_code(int* out) const;
 
-    // Graceful stop: GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT) then wait up to `timeout_ms`.
+    // Request cancellation. The exit callback is delivered once the process stops.
     bool Stop(int timeout_ms = 5000);
 
     // Hard kill.
@@ -51,6 +52,7 @@ private:
     void CloseAll();
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> process_ended_{false};
     HANDLE h_process_ = nullptr;
     HANDLE h_pipe_read_  = nullptr;
     HANDLE h_pipe_write_ = nullptr;

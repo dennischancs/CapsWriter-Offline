@@ -29,6 +29,7 @@ MANIFEST
 # PyInstaller 打包配置
 # 通常这些文件由脚本生成，可能包含本地路径
 *.manifest
+!win32/CapsWriter/src/app.manifest
 *.spec
 *.zip
 

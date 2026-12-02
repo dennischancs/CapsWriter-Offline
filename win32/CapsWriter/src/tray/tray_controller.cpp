@@ -1,5 +1,5 @@
 #include "tray/tray_controller.h"
-#include <shellapi.h>
+#include "app_icon.h"
 
 TrayController::~TrayController() {
     Destroy();
@@ -7,13 +7,15 @@ TrayController::~TrayController() {
 
 bool TrayController::Create(HWND owner_hwnd) {
     if (owner_hwnd == nullptr) return false;
+    if (created() && nid_.hWnd == owner_hwnd) return true;
+    Destroy();
 
     nid_ = {};
     nid_.cbSize  = sizeof(NOTIFYICONDATAW);
     nid_.hWnd    = owner_hwnd;
     nid_.uID     = 1;
-    nid_.uFlags  = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    nid_.hIcon   = LoadIconW(nullptr, IDI_APPLICATION);
+    nid_.uFlags  = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+    nid_.hIcon   = LoadAppIcon(GetDpiForSystem(), true);
     nid_.uCallbackMessage = kBaseMsg;
 
     // Tooltip text (63 chars max).
@@ -24,6 +26,8 @@ bool TrayController::Create(HWND owner_hwnd) {
         nid_ = {};
         return false;
     }
+    nid_.uVersion = NOTIFYICON_VERSION_4;
+    version_four_ = Shell_NotifyIconW(NIM_SETVERSION, &nid_) != FALSE;
     callback_msg_ = kBaseMsg;
     return true;
 }
@@ -33,4 +37,5 @@ void TrayController::Destroy() {
     Shell_NotifyIconW(NIM_DELETE, &nid_);
     nid_ = {};
     callback_msg_ = 0;
+    version_four_ = false;
 }

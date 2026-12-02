@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(CapsWriterGui VERSION 1.0.0 LANGUAGES C CXX)
+project(CapsWriterGui VERSION 2.8.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -34,6 +34,7 @@ add_executable(capswriter WIN32
     src/main.cpp
     src/resource.rc
     src/app/capswriter_app.cpp
+    src/app/install_paths.cpp
 
     src/window/main_frame.cpp
 
@@ -59,13 +60,50 @@ target_link_libraries(capswriter PRIVATE
     Comctl32      # Common Controls (tab, list, progress, button, edit, etc.)
     shell32       # Shell_NotifyIconW, ShellExecuteW
     ole32         # COM (ShellExecuteW etc.) — Win32++ CWinApp already calls OleInitialize
+    advapi32      # Per-user window preferences
     user32        # Window manager
     gdi32         # GDI
     ws2_32        # Winsock (tcpPortOpen probe)
     shlwapi       # Path helpers
+    windowsapp    # Windows.Data.Json
 )
 
-# DPI awareness manifest — embed into the .exe so CreateWindowExW gets correct DPI.
-set_target_properties(capswriter PROPERTIES
-    WIN32_EXECUTABLE TRUE
-)
+# resource.rc embeds the manifest for visual styles and per-monitor DPI.
+target_link_options(capswriter PRIVATE /MANIFEST:NO)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(capswriter_install_test
+        tests/install_paths_test.cpp
+        src/app/install_paths.cpp
+    )
+    target_include_directories(capswriter_install_test PRIVATE src)
+    add_test(NAME install_paths COMMAND capswriter_install_test)
+
+    add_executable(capswriter_process_test
+        tests/process_manager_test.cpp
+        src/process/process_manager.cpp
+    )
+    target_include_directories(capswriter_process_test PRIVATE src)
+    # Exercise launching an executable whose own path contains spaces.
+    set_target_properties(capswriter_process_test PROPERTIES OUTPUT_NAME "CapsWriter Process Test")
+    add_test(NAME process_manager COMMAND capswriter_process_test)
+    set_tests_properties(process_manager PROPERTIES TIMEOUT 30)
+
+    add_executable(capswriter_model_test
+        tests/model_catalog_test.cpp
+        src/shellcore/shellcore.cpp
+    )
+    target_include_directories(capswriter_model_test PRIVATE src)
+    add_test(NAME model_catalog COMMAND capswriter_model_test)
+
+    add_executable(capswriter_config_test
+        tests/config_bridge_test.cpp
+        src/config/config_bridge.cpp
+    )
+    target_include_directories(capswriter_config_test PRIVATE src)
+    target_link_libraries(capswriter_config_test PRIVATE windowsapp)
+    set_target_properties(capswriter_config_test PROPERTIES OUTPUT_NAME "CapsWriter Config Test")
+    add_test(NAME config_bridge COMMAND capswriter_config_test)
+    set_tests_properties(config_bridge PROPERTIES TIMEOUT 30)
+endif()

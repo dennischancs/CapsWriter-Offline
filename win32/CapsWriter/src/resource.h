@@ -1,10 +1,10 @@
-// resource.h — application resource IDs.
+// resource.h - application resource IDs.
 #pragma once
 
 // Icon resource ID (used in PreRegisterClass + window class).
-#define IDI_CAPSWITER_ICON          1
+#define IDI_CAPSWRITER_ICON          1
 
-// App-specific command IDs — 120+ to avoid Win32++ conflicts.
+// App-specific command IDs - 120+ to avoid Win32++ conflicts.
 #define ID_CAPSWITER_OPEN_LOG       120
 #define ID_CAPSWITER_OPEN_HOTWORDS  121
-#define ID_CAPSWITER_LICENSE        122
+#define ID_CAPSWRITER_LICENSE       122
