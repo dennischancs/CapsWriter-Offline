@@ -9,11 +9,12 @@
 #include "wxx_stdcontrols.h"   // CButton, CEdit, CStatic
 #include "wxx_controls.h"      // CComboBox, CProgressBar
 #include "wxx_tab.h"           // CTab
-#include "wxx_listview.h"      // CListView
+#include "window/log_view.h"
 
 // Need Lamp enum and message constants from capswriter_app.h.
 #include "app/capswriter_app.h"
 #include "config/config_bridge.h"
+#include "shellcore/progress.h"
 
 #include <future>
 
@@ -53,6 +54,7 @@ public:
     virtual BOOL OnCommand(WPARAM wparam, LPARAM lparam) override;
     virtual LRESULT OnNotify(WPARAM wparam, LPARAM lparam) override;
     virtual LRESULT OnSize(UINT msg, WPARAM wparam, LPARAM lparam) override;
+    virtual BOOL PreTranslateMessage(MSG& msg) override;
     virtual LRESULT WndProc(UINT msg, WPARAM wparam, LPARAM lparam) override;
 
     // Window class registration + CREATESTRUCT customization.
@@ -61,6 +63,7 @@ public:
 
     // Lamp color set from UI thread.
     void SetLamp(Lamp color);
+    void BeginModelWarmup();
 
 private:
     // Layout helpers.
@@ -75,7 +78,7 @@ private:
     LRESULT HandleTrayMessage(WPARAM wparam, LPARAM lparam);
     void HandleAppMessage(UINT msg, WPARAM wparam, LPARAM lparam);
     void AppendLogLine(const std::string& line);
-    void UpdateProgressFromLog(const std::string& line);
+    void ShowBatchCount(const BatchCount& count);
     void SyncModelCombos();          // Rebuild model + settings combos from app state.
     void HandleModelRefreshTimer();  // WM_TIMER: rescan models, sync UI when changed.
     void UpdateButtonStates(bool running);
@@ -89,7 +92,7 @@ private:
     void ShowTrayMenu(POINT anchor);
 
     // Lamp state.
-    Lamp lamp_ = Lamp::Yellow;
+    Lamp lamp_ = Lamp::Red;
 
     // 现代视觉 — Segoe UI 字体（OnCreate 创建，OnDestroy 释放）。
     HFONT font_ = nullptr;        // 常规 10pt
@@ -114,8 +117,10 @@ private:
     Win32xx::CButton       stop_btn_;
     Win32xx::CProgressBar  progress_bar_;
     Win32xx::CStatic       header_text_;
+    Win32xx::CStatic       batch_status_;
     Win32xx::CStatic       lamp_static_;
-    Win32xx::CListView     log_view_;
+    Win32xx::CStatic       ready_text_;
+    CLogView               log_view_;
 
     // Settings page controls — row of label + edit pairs.
     Win32xx::CStatic       settings_label_addr_;
@@ -134,6 +139,7 @@ private:
     bool close_prompt_open_ = false;
     bool config_requested_ = false;
     bool config_saving_ = false;
+    bool warming_up_ = false;
     bool batch_running_ = false;
     std::optional<ConfigFields> config_fields_;
     std::future<ConfigResult> config_operation_;
@@ -154,8 +160,9 @@ private:
     // Model state.
     std::vector<std::wstring> combo_ids_;   // Model ids parallel to model_cb_ items.
     std::wstring selected_model_id_;       // Id of the combo selection (ASCII).
-    int batch_total_ = 0;
-    int batch_current_ = 0;
+    ProgressLog progress_log_;
+    std::optional<size_t> send_log_row_;
+    std::optional<size_t> transcribe_log_row_;
     bool batch_stopping_ = false;
 
     // Auto model-refresh timer (rescans models/ every few seconds).

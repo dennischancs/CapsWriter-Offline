@@ -30,11 +30,14 @@ InstallCheck CheckInstallation(const fs::path& requested, const fs::path& gui_di
 
     const auto find_helper = [&](const wchar_t* file, const wchar_t* script,
                                  const wchar_t* label, std::wstring& executable, bool& source) {
+        const auto gui_helper = gui_dir / file;
+        // Keep the GUI and its packaged helpers together when using an older backend.
+        if (!gui_dir.empty() && gui_helper != root / file && FileExists(gui_helper)) {
+            executable = gui_helper.native();
+            return true;
+        }
         if (FileExists(root / file)) {
             executable = (root / file).native();
-        } else if (!gui_dir.empty() && FileExists(gui_dir / file)) {
-            executable = (gui_dir / file).native();
-            return true;
         } else if (!python.empty() && FileExists(root / script)) {
             executable = python.native();
             source = true;

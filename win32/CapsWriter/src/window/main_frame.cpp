@@ -9,15 +9,10 @@
 #include "tray/tray_menu.h"
 #include "capswriter_version.h"
 #include "app_icon.h"
-#include <windowsx.h>
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <wrl/implements.h>
 #include <filesystem>
-#include <charconv>
-#include <cmath>
-#include <unordered_map>
-#include <regex>
 #include <fstream>
 #include <string>
 
@@ -326,8 +321,7 @@ int CMainFrame::OnCreate(CREATESTRUCT& cs) {
     }
 
     SyncModelCombos();
-    header_text_.SetWindowText(L"待转录 0 个");
-    SetLamp(Lamp::Yellow);
+    SetLamp(Lamp::Red);
 
     // 模型自动刷新 — 周期性重扫 models/ 目录，列表变化时同步下拉框。
     SetTimer(kModelRefreshTimerId, kModelRefreshIntervalMs, nullptr);
@@ -342,7 +336,7 @@ int CMainFrame::OnCreate(CREATESTRUCT& cs) {
 
 void CMainFrame::CreateBatchPage() {
     tab_.CreateEx(0, WC_TABCONTROLW, L"",
-        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS,
         0, 0, 0, 0, *this, 0);
 
     TCITEMW tie = {};
@@ -363,24 +357,6 @@ void CMainFrame::CreateBatchPage() {
     MakeChild(browse_btn_, L"BUTTON", L"打开…",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         0, 0, 0, 0, *this, IDC_BROWSE);
-    MakeChild(model_label_, L"STATIC", L"模型",
-        WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0, *this, 0);
-    MakeChild(model_refresh_btn_, L"BUTTON", L"刷新",
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        0, 0, 0, 0, *this, IDC_REFRESH_MODEL);
-    MakeChild(model_cb_, L"COMBOBOX", L"",
-        WS_CHILD | WS_VISIBLE | WS_BORDER | CBS_DROPDOWNLIST,
-        0, 0, 0, 0, *this, 0);
-    MakeChild(log_label_, L"STATIC", L"日志",
-        WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0, *this, 0);
-    MakeChild(log_level_cb_, L"COMBOBOX", L"",
-        WS_CHILD | WS_VISIBLE | WS_BORDER | CBS_DROPDOWNLIST,
-        0, 0, 0, 0, *this, 0);
-    log_level_cb_.AddString(L"所有日志");
-    log_level_cb_.AddString(L"INFO");
-    log_level_cb_.AddString(L"WARNING");
-    log_level_cb_.AddString(L"ERROR");
-    log_level_cb_.SetCurSel(0);
 
     // Checkboxes.
     MakeChild(recursive_cb_, L"BUTTON", L"递归搜索",
@@ -399,6 +375,26 @@ void CMainFrame::CreateBatchPage() {
     MakeChild(stop_server_cb_, L"BUTTON", L"完成后停止服务",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 0,0,0,0,*this,0);
 
+    // Model and log filters follow the options in the visual and keyboard order.
+    MakeChild(model_label_, L"STATIC", L"模型",
+        WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0, *this, 0);
+    MakeChild(model_cb_, L"COMBOBOX", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | CBS_DROPDOWNLIST,
+        0, 0, 0, 0, *this, 0);
+    MakeChild(model_refresh_btn_, L"BUTTON", L"刷新",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+        0, 0, 0, 0, *this, IDC_REFRESH_MODEL);
+    MakeChild(log_label_, L"STATIC", L"日志",
+        WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0, *this, 0);
+    MakeChild(log_level_cb_, L"COMBOBOX", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | CBS_DROPDOWNLIST,
+        0, 0, 0, 0, *this, 0);
+    log_level_cb_.AddString(L"DEBUG");
+    log_level_cb_.AddString(L"INFO");
+    log_level_cb_.AddString(L"WARNING");
+    log_level_cb_.AddString(L"ERROR");
+    log_level_cb_.SetCurSel(1);
+
     // Start / stop buttons.
     MakeChild(start_btn_, L"BUTTON", L"开始转录",
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP, 0,0,0,0,*this,IDC_START);
@@ -406,11 +402,15 @@ void CMainFrame::CreateBatchPage() {
         WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP, 0,0,0,0,*this,IDC_STOP);
     stop_btn_.EnableWindow(FALSE);
 
-    // Header + lamp.
-    MakeChild(header_text_, L"STATIC", L"待转录 0 个",
-        WS_CHILD | WS_VISIBLE | SS_LEFT, 0,0,0,0,*this,0);
+    // The file count, task status, and server status each have their own label.
+    MakeChild(header_text_, L"STATIC", L"当前 0 / 总计 0",
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE, 0,0,0,0,*this,0);
+    MakeChild(batch_status_, L"STATIC", L"空闲",
+        WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_CENTERIMAGE, 0,0,0,0,*this,0);
     MakeChild(lamp_static_, L"STATIC", L"●",
-        WS_CHILD | WS_VISIBLE | SS_LEFT, 0,0,0,0,*this,0);
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE, 0,0,0,0,*this,0);
+    MakeChild(ready_text_, L"STATIC", L"还没准备好",
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE, 0,0,0,0,*this,0);
 
     // Progress bar.
     MakeChild(progress_bar_, PROGRESS_CLASSW, L"",
@@ -418,11 +418,7 @@ void CMainFrame::CreateBatchPage() {
     progress_bar_.SetRange(0, 1000);
     progress_bar_.SetPos(0);
 
-    // Log list view — single column width is flexible (auto-sized in DoLayout).
-    log_view_.CreateEx(0, WC_LISTVIEWW, L"",
-        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
-        0, 0, 0, 0, *this, 0);
-    log_view_.InsertColumn(0, L"日志", LVCFMT_LEFT, -2);  // -2 = fill available width
+    log_view_.CreateLog(GetHwnd());
 }
 
 // ---------------------------------------------------------------------------
@@ -522,15 +518,17 @@ void CMainFrame::DoLayout() {
 
     move(start_btn_, kMargin, y, 108, 36);
     move(stop_btn_, kMargin + 116, y, 108, 36);
-    move(lamp_static_, kMargin + 240, y + 8, 24, 24);
-    const int status_x = kMargin + 265;
-    const int progress_x = status_x + 174;
-    move(header_text_, status_x, y + 7, 168, 26);
-    move(progress_bar_, progress_x, y + 11, right - progress_x, 14);
-    y += 49;
+    const int count_x = kMargin + 240;
+    const int progress_x = count_x + 148;
+    const int status_x = right - 108;
+    move(header_text_, count_x, y, progress_x - count_x - 8, 36);
+    move(progress_bar_, progress_x, y + 12, status_x - progress_x - 8, 12);
+    move(batch_status_, status_x, y, right - status_x, 36);
+    move(lamp_static_, kMargin, y + 42, 16, 24);
+    move(ready_text_, kMargin + 22, y + 42, 200, 24);
+    y += 76;
 
     move(log_view_, kMargin, y, width - 2 * kMargin, std::max(60, height - y - kMargin));
-    log_view_.SetColumnWidth(0, px(width - 2 * kMargin - 20));
 
     // ---- Settings page ----
     int label_sw = 120, field_sw = 300, gap_y = 56;
@@ -585,7 +583,9 @@ void CMainFrame::ApplyTabVisibility() {
     start_btn_.ShowWindow(show);
     stop_btn_.ShowWindow(show);
     lamp_static_.ShowWindow(show);
+    ready_text_.ShowWindow(show);
     header_text_.ShowWindow(show);
+    batch_status_.ShowWindow(show);
     progress_bar_.ShowWindow(show);
     log_view_.ShowWindow(show);
 
@@ -611,6 +611,9 @@ void CMainFrame::ApplyTabVisibility() {
 
 void CMainFrame::SetLamp(Lamp color) {
     lamp_ = color;
+    const auto* text = color == Lamp::Green ? L"Ready"
+        : color == Lamp::Yellow ? L"正在准备" : L"还没准备好";
+    ready_text_.SetWindowText(text);
     ::InvalidateRect(lamp_static_.GetHwnd(), nullptr, TRUE);
 }
 
@@ -703,7 +706,7 @@ BOOL CMainFrame::OnCommand(WPARAM wparam, LPARAM lparam) {
 
     case IDC_START: {
         auto* pApp = CapsWriterApp::GetInstance();
-        if (!pApp || batch_running_ || config_saving_) return TRUE;
+        if (!pApp || batch_running_ || config_saving_ || warming_up_) return TRUE;
         CStringW target_str = path_edit_.GetWindowText();
         std::wstring target = ResolveTarget(target_str.GetString(), pApp->paths().root_dir);
         if (target.empty()) {
@@ -728,20 +731,23 @@ BOOL CMainFrame::OnCommand(WPARAM wparam, LPARAM lparam) {
         bool start_server = (start_server_cb_.GetCheck() == BST_CHECKED);
         bool stop_server  = (stop_server_cb_.GetCheck() == BST_CHECKED);
 
+        batch_stopping_ = false;
+        progress_log_ = {};
+        send_log_row_.reset();
+        transcribe_log_row_.reset();
+        ShowBatchCount({});
+        batch_status_.SetWindowText(L"转录中");
+        UpdateButtonStates(true);
         pApp->StartBatch(target, model_w, recursive, split_long, force,
                          hidden, start_server, stop_server);
-        UpdateButtonStates(true);
-        SetLamp(Lamp::Yellow);
-        batch_stopping_ = false;
-        batch_total_ = batch_current_ = 0;
-        progress_bar_.SetPos(0);
-        header_text_.SetWindowText(L"正在准备转录");
         return TRUE;
     }
     case IDC_STOP:
+        if (!batch_running_ || batch_stopping_) return TRUE;
         batch_stopping_ = true;
         stop_btn_.EnableWindow(FALSE);
-        header_text_.SetWindowText(L"正在停止");
+        batch_status_.SetWindowText(L"正在停止");
+        AppendLogLine("正在停止");
         if (auto* pApp = CapsWriterApp::GetInstance()) pApp->StopBatch();
         return TRUE;
 
@@ -884,13 +890,13 @@ void CMainFrame::UpdateConfigControls() {
     settings_edit_port_.EnableWindow(editable);
     settings_edit_threshold_.EnableWindow(editable);
     settings_cb_model_.EnableWindow(editable && settings_model_ids_.size() > 1);
-    settings_save_btn_.EnableWindow(editable && !batch_running_);
+    settings_save_btn_.EnableWindow(editable && !batch_running_ && !warming_up_);
     settings_reload_btn_.EnableWindow(!config_operation_.valid());
-    start_btn_.EnableWindow(!batch_running_ && !config_saving_);
+    start_btn_.EnableWindow(!batch_running_ && !config_saving_ && !warming_up_);
 }
 
 void CMainFrame::SaveSettings() {
-    if (!config_fields_ || config_operation_.valid() || batch_running_) return;
+    if (!config_fields_ || config_operation_.valid() || batch_running_ || warming_up_) return;
     auto edited = *config_fields_;
     edited.address = settings_edit_addr_.GetWindowText().GetString();
     edited.port = settings_edit_port_.GetWindowText().GetString();
@@ -993,6 +999,20 @@ LRESULT CMainFrame::OnNotify(WPARAM wparam, LPARAM lparam) {
 // WndProc.
 // ---------------------------------------------------------------------------
 
+BOOL CMainFrame::PreTranslateMessage(MSG& msg) {
+    if (msg.message != WM_KEYDOWN) return FALSE;
+    if (msg.wParam == VK_TAB) return IsDialogMessage(msg);
+
+    // Enter activates the focused push button. Edits and combo boxes keep
+    // their native handling, including Enter used to confirm IME composition.
+    if (msg.wParam == VK_RETURN && msg.hwnd != GetHwnd()) {
+        const LRESULT code = ::SendMessageW(msg.hwnd, WM_GETDLGCODE, msg.wParam,
+                                           reinterpret_cast<LPARAM>(&msg));
+        if (code & (DLGC_DEFPUSHBUTTON | DLGC_UNDEFPUSHBUTTON)) return IsDialogMessage(msg);
+    }
+    return FALSE;
+}
+
 LRESULT CMainFrame::WndProc(UINT msg, WPARAM wparam, LPARAM lparam) {
     try {
         if (msg == WM_GETMINMAXINFO) {
@@ -1021,6 +1041,11 @@ LRESULT CMainFrame::WndProc(UINT msg, WPARAM wparam, LPARAM lparam) {
         if (msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLORBTN) {
             HDC hdc = reinterpret_cast<HDC>(wparam);
             HWND ctl = reinterpret_cast<HWND>(lparam);
+            if (ctl == log_view_.GetHwnd()) {
+                SetBkColor(hdc, ::GetSysColor(COLOR_WINDOW));
+                SetTextColor(hdc, ::GetSysColor(COLOR_WINDOWTEXT));
+                return reinterpret_cast<LRESULT>(::GetSysColorBrush(COLOR_WINDOW));
+            }
             SetBkMode(hdc, TRANSPARENT);
             SetBkColor(hdc, kBgColor);
             if (ctl == lamp_static_.GetHwnd()) {
@@ -1058,7 +1083,7 @@ LRESULT CMainFrame::WndProc(UINT msg, WPARAM wparam, LPARAM lparam) {
             }
         }
         if (msg >= CapsWriterApp::WM_APP_LOG &&
-            msg <= CapsWriterApp::WM_APP_BATCH_FAILED) {
+            msg <= CapsWriterApp::WM_APP_PREPARE_EXIT) {
             HandleAppMessage(msg, wparam, lparam);
             return 0;
         }
@@ -1071,7 +1096,7 @@ LRESULT CMainFrame::WndProc(UINT msg, WPARAM wparam, LPARAM lparam) {
 // Tray.
 // ---------------------------------------------------------------------------
 
-LRESULT CMainFrame::HandleTrayMessage(WPARAM wparam, LPARAM lparam) {
+LRESULT CMainFrame::HandleTrayMessage(WPARAM, LPARAM lparam) {
     auto* app = CapsWriterApp::GetInstance();
     if (!app || !app->tray()) return 0;
 
@@ -1080,9 +1105,7 @@ LRESULT CMainFrame::HandleTrayMessage(WPARAM wparam, LPARAM lparam) {
     if (event == NIN_SELECT || event == NIN_KEYSELECT || (!modern && event == WM_LBUTTONUP)) {
         OnCommand(TrayMenu::kShowMain, 0);
     } else if ((modern && event == WM_CONTEXTMENU) || (!modern && event == WM_RBUTTONUP)) {
-        POINT anchor{GET_X_LPARAM(wparam), GET_Y_LPARAM(wparam)};
-        if (!modern || (anchor.x == -1 && anchor.y == -1)) GetCursorPos(&anchor);
-        ShowTrayMenu(anchor);
+        ShowTrayMenu(app->tray()->MenuAnchor());
     }
     return 0;
 }
@@ -1097,86 +1120,112 @@ void CMainFrame::ShowTrayMenu(POINT anchor) {
 // App messages.
 // ---------------------------------------------------------------------------
 
+void CMainFrame::BeginModelWarmup() {
+    auto* app = CapsWriterApp::GetInstance();
+    if (!app || warming_up_ || batch_running_) return;
+    if (app->default_model_id.empty()) {
+        SetLamp(Lamp::Red);
+        AppendLogLine("INFO 未找到已安装的默认模型，请安装模型后刷新列表。");
+        return;
+    }
+    warming_up_ = true;
+    SetLamp(Lamp::Yellow);
+    UpdateConfigControls();
+    AppendLogLine("INFO 正在后台加载默认模型");
+    app->WarmUpDefaultModel();
+}
+
 void CMainFrame::HandleAppMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
     switch (msg) {
+    case CapsWriterApp::WM_APP_PREPARE_EXIT:
+        warming_up_ = false;
+        UpdateConfigControls();
+        SetLamp(lparam == 0 ? Lamp::Green : Lamp::Red);
+        if (lparam == 0) AppendLogLine("INFO 默认模型已就绪");
+        else if (lparam == 3) AppendLogLine("INFO 已跳过后台加载");
+        else AppendLogLine("ERROR 默认模型加载失败，可查看日志后重试转录");
+        break;
     case CapsWriterApp::WM_APP_LOG: {
         std::unique_ptr<std::string> line(reinterpret_cast<std::string*>(wparam));
         if (!line) return;
         AppendLogLine(*line);
-        UpdateProgressFromLog(*line);
         break;
     }
     case CapsWriterApp::WM_APP_EXIT: {
         UpdateButtonStates(false);
-        const bool ok = lparam == 0;
-        if (batch_stopping_) {
-            SetLamp(Lamp::Yellow);
-            header_text_.SetWindowText(L"已停止转录");
-        } else {
-            SetLamp(ok ? Lamp::Green : Lamp::Red);
-            header_text_.SetWindowText(ok ? L"已完成" : L"转录失败，请查看日志");
-            if (ok && batch_total_ > 0) progress_bar_.SetPos(1000);
-        }
+        batch_status_.SetWindowText(batch_exit_label(static_cast<int>(lparam), batch_stopping_));
+        if (lamp_ == Lamp::Yellow) SetLamp(Lamp::Red);
         batch_stopping_ = false;
         break;
     }
-    case CapsWriterApp::WM_APP_BATCH_STARTED: UpdateButtonStates(true); SetLamp(Lamp::Green); break;
+    case CapsWriterApp::WM_APP_BATCH_STARTED: UpdateButtonStates(true); break;
     case CapsWriterApp::WM_APP_BATCH_DONE:   UpdateButtonStates(false); break;
-    case CapsWriterApp::WM_APP_BATCH_FAILED: UpdateButtonStates(false); SetLamp(Lamp::Red); break;
+    case CapsWriterApp::WM_APP_BATCH_FAILED: UpdateButtonStates(false); break;
     }
 }
 
 void CMainFrame::AppendLogLine(const std::string& line) {
+    const auto plain = plain_log_line(line);
+    if (plain.find_first_not_of(" \t\n") == std::string::npos) return;
+    if (batch_running_) {
+        if (const auto count = batch_count_from_log(plain)) {
+            ShowBatchCount(*count);
+            // A short file can emit only one update, at the same duration as the previous file.
+            if (count->current > 0) progress_log_ = {};
+        }
+        if (plain.starts_with("服务端已在 ") || plain.starts_with("服务端已就绪 ")) {
+            SetLamp(Lamp::Green);
+            if (!batch_stopping_) batch_status_.SetWindowText(L"转录中");
+        } else if (plain.find("正在重启服务端。") != std::string::npos ||
+                   plain.find("正在换成") != std::string::npos ||
+                   plain.find("正在重启后再用") != std::string::npos) {
+            SetLamp(Lamp::Yellow);
+            if (!batch_stopping_) batch_status_.SetWindowText(L"正在换成所选模型");
+        } else if (plain.starts_with("正在启动服务端，")) {
+            SetLamp(Lamp::Yellow);
+        } else if (plain.starts_with("服务端已停止 ") ||
+                   (plain.starts_with("服务端 ") && plain.find("没开。") != std::string::npos)) {
+            SetLamp(Lamp::Red);
+        }
+    }
+    const auto level_index = log_level_cb_.GetCurSel();
+    const auto level = level_index >= 0 && level_index <= static_cast<int>(LogLevel::Error)
+        ? static_cast<LogLevel>(level_index) : LogLevel::Info;
+    if (!log_line_visible(plain, level)) return;
+    const auto edit = progress_log_.Ingest(plain);
+    if (edit.action == ProgressAction::Drop) return;
+    const auto stamped = stamp_log_line(plain);
+
     // 后端（Python）输出为 UTF-8；Win32++ AtoW 按 ANSI(GBK) 转码会产生乱码。
     // 先按 UTF-8 严格解码，失败再回退 ANSI。
     std::wstring w;
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                line.data(), static_cast<int>(line.size()), nullptr, 0);
+                                stamped.data(), static_cast<int>(stamped.size()), nullptr, 0);
     if (n > 0) {
         w.resize(n);
         MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                            line.data(), static_cast<int>(line.size()), w.data(), n);
+                            stamped.data(), static_cast<int>(stamped.size()), w.data(), n);
     } else {
-        n = MultiByteToWideChar(CP_ACP, 0, line.data(), static_cast<int>(line.size()), nullptr, 0);
+        n = MultiByteToWideChar(CP_ACP, 0, stamped.data(), static_cast<int>(stamped.size()), nullptr, 0);
         if (n > 0) {
             w.resize(n);
-            MultiByteToWideChar(CP_ACP, 0, line.data(), static_cast<int>(line.size()), w.data(), n);
+            MultiByteToWideChar(CP_ACP, 0, stamped.data(), static_cast<int>(stamped.size()), w.data(), n);
         }
     }
-    int idx = log_view_.GetItemCount();
-    log_view_.InsertItem(idx, w.c_str());
-    log_view_.EnsureVisible(idx, FALSE);
+    if (!edit.kind) {
+        log_view_.AppendLine(w);
+        return;
+    }
+    auto& row = *edit.kind == ProgressKind::Send ? send_log_row_ : transcribe_log_row_;
+    if (edit.action == ProgressAction::Replace && row && log_view_.ReplaceLine(*row, w)) return;
+    row = log_view_.AppendLine(w);
 }
 
-void CMainFrame::UpdateProgressFromLog(const std::string& line) {
-    static const std::regex kBatchTotal(R"(待转录\s*(\d+)\s*个)");
-    static const std::regex kProgress  (R"(\[(\d+)\s*/\s*(\d+)\])");
-    static const std::regex kSend      (R"(发送进度[:：]\s*(\d+)\s*/\s*(\d+))");
-    static const std::regex kTranscribe(R"(转录进度[:：]\s*(\d+)\s*/\s*(\d+))");
-
-    std::smatch m;
-    if (std::regex_search(line, m, kBatchTotal)) {
-        batch_total_ = std::stoi(m[1].str());
-        batch_current_ = 0;
-        progress_bar_.SetPos(0);
-        wchar_t buf[128]; swprintf_s(buf, L"当前 0 / 总计 %d", batch_total_);
-        header_text_.SetWindowText(buf);
-    }
-    if (std::regex_search(line, m, kProgress)) {
-        batch_current_ = std::stoi(m[1].str());
-        batch_total_ = std::stoi(m[2].str());
-        if (batch_total_ > 0) progress_bar_.SetPos(batch_current_ * 1000 / batch_total_);
-        wchar_t buf[128]; swprintf_s(buf, L"当前 %d / 总计 %d", batch_current_, batch_total_);
-        header_text_.SetWindowText(buf);
-    }
-    if (std::regex_search(line, m, kSend)) {
-        int cur = std::stoi(m[1].str()), tot = std::stoi(m[2].str());
-        if (tot > 0) progress_bar_.SetPos(cur * 1000 / tot);
-    }
-    if (std::regex_search(line, m, kTranscribe)) {
-        int cur = std::stoi(m[1].str()), tot = std::stoi(m[2].str());
-        if (tot > 0) progress_bar_.SetPos(cur * 1000 / tot);
-    }
+void CMainFrame::ShowBatchCount(const BatchCount& count) {
+    const std::wstring label = L"当前 " + std::to_wstring(count.current) +
+        L" / 总计 " + std::to_wstring(count.total);
+    header_text_.SetWindowText(label.c_str());
+    progress_bar_.SetPos(count.ProgressBarPosition());
 }
 
 // ---------------------------------------------------------------------------
@@ -1269,7 +1318,7 @@ void CMainFrame::ApplyFonts() {
         &tab_, &path_edit_, &browse_btn_, &model_label_, &model_refresh_btn_,
         &model_cb_, &log_label_, &log_level_cb_, &recursive_cb_, &force_cb_,
         &split_cb_, &hidden_cb_, &start_server_cb_, &stop_server_cb_,
-        &start_btn_, &stop_btn_, &progress_bar_, &log_view_,
+        &start_btn_, &stop_btn_, &progress_bar_, &log_view_, &ready_text_,
         &settings_label_addr_, &settings_edit_addr_, &settings_label_port_,
         &settings_edit_port_, &settings_label_threshold_, &settings_edit_threshold_,
         &settings_label_model_, &settings_cb_model_, &settings_save_btn_,
@@ -1279,7 +1328,7 @@ void CMainFrame::ApplyFonts() {
     for (auto* c : normal) {
         if (c->GetHwnd()) c->SendMessage(WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
     }
-    Win32xx::CWnd* bold[] = { &header_text_, &lamp_static_ };
+    Win32xx::CWnd* bold[] = { &header_text_, &batch_status_, &lamp_static_ };
     for (auto* c : bold) {
         if (c->GetHwnd()) c->SendMessage(WM_SETFONT, reinterpret_cast<WPARAM>(font_bold_), TRUE);
     }

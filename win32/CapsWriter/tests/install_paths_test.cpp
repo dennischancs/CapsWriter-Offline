@@ -34,11 +34,13 @@ int main() {
         put(gui / L"config_form.exe");
         Require(!CheckInstallation(gui, gui, {}).ready(), "GUI without a backend was accepted");
         backend(separate, L"start_server.exe", put);
+        put(separate / L"batch_transcribe.exe");
+        put(separate / L"config_form.exe");
         const auto split = CheckInstallation(separate, gui, {});
         Require(split.ready() && split.tools.root_dir == separate &&
                 split.tools.batch_exe == gui / L"batch_transcribe.exe" &&
                 split.tools.config_exe == gui / L"config_form.exe" &&
-                split.tools.batch_needs_install_root, "separate install did not reuse GUI helpers");
+                split.tools.batch_needs_install_root, "separate install did not prefer GUI helpers over old copies");
 
         backend(gui, L"start_server.exe", put);
         const auto local = CheckInstallation(gui, gui, {});

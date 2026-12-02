@@ -2,9 +2,6 @@
 
 #include <windows.h>
 #include <shellapi.h>
-#include <string>
-
-// Phase 0 — placeholder tray icon. Phase 1 expands to full menu.
 class TrayController {
 public:
     TrayController() = default;
@@ -12,6 +9,7 @@ public:
 
     bool Create(HWND owner_hwnd);   // Shell_NotifyIconW(NIM_ADD)
     void Destroy();                 // Shell_NotifyIconW(NIM_DELETE)
+    POINT MenuAnchor() const noexcept;
 
     // Return NIF flags + callback message used by owner window.
     UINT callback_message() const noexcept { return callback_msg_; }

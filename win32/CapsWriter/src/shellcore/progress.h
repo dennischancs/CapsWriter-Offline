@@ -1,28 +1,37 @@
 #pragma once
 
-// Progress state machine translated from Swift ShellCore.swift.
-// Two message types:
-//   send     "发送进度: 1 / 3"  — sender still running
-//   progress "转录进度: 4 / 10" — progress per file
-//   done     "发送完成" / "全部完成"
-
+#include <optional>
 #include <string>
 #include <string_view>
-#include <optional>
-#include <variant>
 
-enum class ProgressKind { None, Send, Progress, Done };
-
-struct ProgressEdit {
-    ProgressKind kind = ProgressKind::None;
-    std::string line;          // full original line (after plain_log_line).
-    std::string label;         // "发送" or "转录"
+struct BatchCount {
     int current = 0;
-    int total   = 0;
-    bool is_edit = false;      // true → replace previous same-kind line; false → append.
+    int total = 0;
 
-    // Convenience — format for display.
-    std::string display() const;
+    int ProgressBarPosition() const;
 };
 
-ProgressEdit progress_edit(std::string_view line);
+std::optional<BatchCount> batch_count_from_log(std::string_view plain_line);
+const wchar_t* batch_exit_label(int code, bool stopped_by_user);
+
+enum class LogLevel { Debug, Info, Warning, Error };
+
+std::string stamp_log_line(std::string_view plain_line);
+bool log_line_visible(std::string_view plain_line, LogLevel level);
+
+enum class ProgressKind { Send, Transcribe };
+enum class ProgressAction { Append, Replace, Drop };
+
+struct ProgressEdit {
+    ProgressAction action = ProgressAction::Append;
+    std::optional<ProgressKind> kind;
+};
+
+class ProgressLog {
+public:
+    ProgressEdit Ingest(std::string_view plain_line);
+
+private:
+    std::optional<double> send_;
+    std::optional<double> transcribe_;
+};

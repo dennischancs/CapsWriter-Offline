@@ -40,6 +40,7 @@ import threading
 import time
 from datetime import datetime
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 
 from core.tools.progress_log import ProgressGate, apply_progress_line
@@ -391,12 +392,49 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+class BatchInProgress(RuntimeError):
+    pass
+
+
 class BatchLock:
     def __init__(self, path: Path):
         self.path = path
         self._held = False
+        self._mutex = None
 
     def acquire(self) -> None:
+        if os.name == 'nt':
+            self._acquire_windows_mutex()
+        try:
+            self._acquire_file()
+        except BaseException:
+            self._release_windows_mutex()
+            raise
+
+    def _acquire_windows_mutex(self) -> None:
+        import _winapi
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel.CreateMutexW.restype = wintypes.HANDLE
+        key = sha256(os.path.normcase(str(self.path.resolve())).encode('utf-8')).hexdigest()
+        ctypes.set_last_error(0)
+        handle = kernel.CreateMutexW(None, False, f'Local\\CapsWriterBatch-{key}')
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            _winapi.CloseHandle(handle)
+            raise BatchInProgress('同一安装目录正在准备服务或转录')
+        self._mutex = handle
+
+    def _release_windows_mutex(self) -> None:
+        if self._mutex is not None:
+            import _winapi
+            _winapi.CloseHandle(self._mutex)
+            self._mutex = None
+
+    def _acquire_file(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if self.path.exists():
             try:
@@ -404,7 +442,7 @@ class BatchLock:
             except (OSError, ValueError):
                 pid = 0
             if _pid_alive(pid):
-                raise RuntimeError(f'已有批量转录在运行 (pid {pid})。等它结束，或确认已经退出后删掉 {self.path}')
+                raise BatchInProgress(f'已有批量转录在运行 (pid {pid})。等它结束，或确认已经退出后删掉 {self.path}')
             try:
                 self.path.unlink()
             except OSError:
@@ -412,12 +450,18 @@ class BatchLock:
         try:
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError as exc:
-            raise RuntimeError(f'已有批量转录在运行: {self.path}') from exc
+            raise BatchInProgress(f'已有批量转录在运行: {self.path}') from exc
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
             handle.write(str(os.getpid()))
         self._held = True
 
     def release(self) -> None:
+        try:
+            self._release_file()
+        finally:
+            self._release_windows_mutex()
+
+    def _release_file(self) -> None:
         if not self._held:
             return
         try:
@@ -605,6 +649,7 @@ $rows = @(
         $process = Get-CimInstance Win32_Process -Filter "ProcessId = $owner" -ErrorAction SilentlyContinue
         [pscustomobject]@{{
             Pid = [int]$owner
+            Parent = [int]$process.ParentProcessId
             Exe = $process.ExecutablePath
             Command = $process.CommandLine
             Started = if ($process.CreationDate) {{
@@ -647,12 +692,15 @@ def windows_install_server(process, root):
     return script.is_absolute() and script.resolve() == (root / 'start_server.py').resolve()
 
 
-def stop_windows_server(host, port):
+def is_loopback(host):
     try:
-        loopback = host.lower() == 'localhost' or ipaddress.ip_address(host).is_loopback
+        return host.lower() == 'localhost' or ipaddress.ip_address(host).is_loopback
     except ValueError:
-        loopback = False
-    if not loopback:
+        return False
+
+
+def stop_windows_server(host, port):
+    if not is_loopback(host):
         raise RuntimeError(f'无法自动重启远程服务端 {host}:{port}。请在服务端更换模型。')
 
     listeners = windows_listener_processes(port)
@@ -726,7 +774,7 @@ def launch_server(command, log_handle):
         set_dll_directory(sys._MEIPASS)
 
 
-def ensure_server(start: bool, timeout: float) -> subprocess.Popen | None:
+def ensure_server(start: bool, timeout: float, before_launch=None) -> subprocess.Popen | None:
     """端口已通时返回 None。否则按需启动 start_server.py，返回子进程。"""
     host, port = server_endpoint()
     if server_is_up(host, port):
@@ -739,6 +787,8 @@ def ensure_server(start: bool, timeout: float) -> subprocess.Popen | None:
     log_dir = ROOT / 'logs'
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / 'batch_server.log'
+    if before_launch is not None:
+        before_launch()
     print(f'正在启动服务端，日志: {log_path}')
     with log_path.open('ab') as log_handle:
         process = launch_server(command, log_handle)
@@ -779,6 +829,92 @@ def prepare_server(start: bool = True, timeout: float = 180, should_stop=None) -
     if not server_is_up(host, port, timeout=0.4):
         return f'not-ready {host}:{port} 没有开始监听'
     return f'ready {host}:{port}'
+
+
+def prepare_windows_server(model, timeout=SERVER_WAIT_SECONDS):
+    """Preload the Windows GUI's default model without restarting any live server."""
+    host, port = server_endpoint()
+    if not is_loopback(host):
+        return f'skipped 已配置远程服务端 {host}:{port}'
+    lock = BatchLock(ROOT / 'logs' / 'batch_transcribe.lock')
+    try:
+        lock.acquire()
+    except BatchInProgress as exc:
+        return f'skipped {exc}'
+    try:
+        process = ensure_server(
+            True, timeout, before_launch=lambda: apply_model_choice(model),
+        )
+        listeners = windows_listener_processes(port)
+        if not listeners or any(not windows_install_server(row, ROOT) for row in listeners):
+            if process is not None and process.poll() is None:
+                process.terminate()
+            return f'skipped 无法确认 {host}:{port} 是当前安装的服务端'
+        if process is not None:
+            for row in listeners:
+                started = row.get('Started')
+                if (isinstance(started, int) and process.poll() is None
+                        and process.pid in (row['Pid'], row.get('Parent'))):
+                    print(f'prepared-server {row["Pid"]}:{started}')
+                    return f'ready {host}:{port}'
+        config_path = ROOT / 'config_server.py'
+        config = config_path.read_text(encoding='utf-8')
+        engine, variant = split_model_choice(model)
+        requested = menu_id_for(engine, variant or read_qwen_variant(config), present=ready_qwen_dirs(ROOT))
+        recorded = loaded_model_path()
+        if len(listeners) == 1 and isinstance(started := listeners[0].get('Started'), int):
+            try:
+                if (recorded.stat().st_mtime >= started / 1000
+                        and not config_is_newer_than_server(config_path, started / 1000)
+                        and read_loaded_model(recorded) == requested):
+                    return f'ready {host}:{port}'
+            except OSError:
+                pass
+        return f'skipped 服务端已运行，首次转录时会核对并切换模型（{host}:{port}）'
+    finally:
+        lock.release()
+
+
+def stop_prepared_windows_server(identity):
+    """Stop the listener this GUI started after checking its original process identity."""
+    if os.name != 'nt' or not identity:
+        return
+    host, port = server_endpoint()
+    if not is_loopback(host):
+        return
+    for row in windows_listener_processes(port):
+        pid = row['Pid']
+        started = row.get('Started')
+        if pid > 1 and isinstance(started, int) and identity == f'{pid}:{started}' and windows_install_server(row, ROOT):
+            if _terminate_windows_process(pid, started):
+                print(f'服务端已停止 (pid {pid})')
+            return
+
+
+def _terminate_windows_process(pid, started_ms):
+    import _winapi
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    try:
+        # PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, plus wait access.
+        handle = _winapi.OpenProcess(0x0001 | 0x1000 | _winapi.SYNCHRONIZE, False, pid)
+    except OSError:
+        return False
+    try:
+        created, exited, system, user = (wintypes.FILETIME() for _ in range(4))
+        if kernel.GetProcessTimes(handle, created, exited, system, user):
+            ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
+            if ticks // 10000 - 11644473600000 == started_ms:
+                _winapi.TerminateProcess(handle, 1)
+                return _winapi.WaitForSingleObject(handle, 5000) == _winapi.WAIT_OBJECT_0
+    except OSError:
+        pass  # It may have exited between checking its creation time and stopping it.
+    finally:
+        _winapi.CloseHandle(handle)
+    return False
 
 
 def _log_tail(path: Path, limit: int = 20) -> str:
@@ -861,10 +997,11 @@ class TranscribeSession:
     async def _run(self, transcriber) -> None:
         if not await transcriber.check():
             raise RuntimeError('环境或服务端连接检查失败')
-        if not await transcriber.send():
+        # Older Windows installations return None; completed output is checked by one().
+        if await transcriber.send() is False:
             detail = getattr(transcriber, 'send_error', '') or '音频发送失败'
             raise RuntimeError(detail)
-        if not await transcriber.receive():
+        if await transcriber.receive() is False:
             raise RuntimeError('没有收到最终识别结果')
 
 
@@ -1099,8 +1236,12 @@ async def run_batch(args: argparse.Namespace, stop: StopFlag | None = None) -> R
                 server.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 server.kill()
+                server.wait(timeout=5)
+            print(f'服务端已停止 (pid {server.pid})。')
         elif server is not None:
             print(f'服务端保持运行 (pid {server.pid})。不需要时再结束它。')
+        elif args.stop_server:
+            stop_prepared_windows_server(getattr(args, 'prepared_server', None))
     return report
 
 
@@ -1133,6 +1274,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--dry-run', action='store_true', help='只列出将要转录的文件')
     parser.add_argument('--no-start-server', action='store_true', help='服务端没开时不要自动启动')
     parser.add_argument('--stop-server', action='store_true', help='结束后关掉本次启动的服务端')
+    parser.add_argument('--prepared-server', help=argparse.SUPPRESS)
     parser.add_argument('--server-timeout', type=float, default=180, help='等待服务端监听的秒数')
     parser.add_argument('--timeout-factor', type=float, default=4.0, help='单文件超时 = 时长 × 系数 + 60 秒')
     parser.add_argument('--min-timeout', type=float, default=180, help='单文件最少等待秒数')
@@ -1158,9 +1300,20 @@ def main(argv: list[str] | None = None) -> int:
         sys.path.insert(0, str(ROOT))
         del incoming[:2]
     if incoming[:1] == ['--prepare']:
-        start = '--no-start-server' not in incoming
-        message = prepare_server(start=start, timeout=SERVER_WAIT_SECONDS)
+        prepare_parser = argparse.ArgumentParser(prog=f'{Path(sys.argv[0]).name} --prepare')
+        prepare_parser.add_argument('--no-start-server', action='store_true')
+        prepare_parser.add_argument('--model', choices=MODEL_ARGUMENTS)
+        options = prepare_parser.parse_args(incoming[1:])
+        try:
+            if os.name == 'nt' and options.model and not options.no_start_server:
+                message = prepare_windows_server(options.model)
+            else:
+                message = prepare_server(start=not options.no_start_server, timeout=SERVER_WAIT_SECONDS)
+        except Exception as exc:
+            message = str(exc)
         print(message)
+        if message.startswith('skipped '):
+            return 3
         return 0 if str(message).startswith('ready ') else 1
     if incoming == ['--stop-background']:
         if os.name == 'nt':
@@ -2333,7 +2486,7 @@ def execute_batch(args: argparse.Namespace, stop: StopFlag | None = None) -> int
     if not args.dry_run:
         try:
             lock.acquire()
-        except RuntimeError as exc:
+        except (OSError, RuntimeError) as exc:
             print(exc, file=sys.stderr)
             SPLIT_AFTER_SECONDS = previous
             return 2

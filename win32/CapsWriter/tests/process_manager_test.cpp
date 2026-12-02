@@ -74,6 +74,15 @@ int wmain(int argc, wchar_t** argv) {
         ::Sleep(15000);
         return 29;
     }
+    if (argc > 1 && std::wstring_view(argv[1]) == L"--legacy-progress") {
+        constexpr std::string_view updates =
+            "    发送进度：0.00s / 12.00s\r    发送进度：12.00s / 12.00s\r\n"
+            "    转录进度: 12.00s\rfinal line without newline";
+        DWORD written = 0;
+        return ::WriteFile(::GetStdHandle(STD_OUTPUT_HANDLE), updates.data(),
+                           static_cast<DWORD>(updates.size()), &written, nullptr) &&
+               written == updates.size() ? 0 : 4;
+    }
 
     std::wstring executable(32768, L'\0');
     const auto size = ::GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
@@ -82,8 +91,9 @@ int wmain(int argc, wchar_t** argv) {
 
     const ProcessConfig echo{executable, L"", kEchoArgs};
     const ProcessConfig hold{executable, L"", {L"--hold"}};
+    const ProcessConfig legacy{executable, L"", {L"--legacy-progress"}};
     const std::vector<std::string> echo_lines{"verified argv", "final line without newline"};
-    Observation first, stopped, restarted;
+    Observation first, stopped, restarted, legacy_log;
     ProcessManager process;
 
     if (!process.Start(echo, first.OnLine(), first.OnExit()) ||
@@ -100,5 +110,10 @@ int wmain(int argc, wchar_t** argv) {
     if (!process.Start(echo, restarted.OnLine(), restarted.OnExit()) ||
         !restarted.WaitForExit(0, echo_lines) || process.running()) {
         return Fail("The child did not relaunch after cancellation");
+    }
+    if (!process.Start(legacy, legacy_log.OnLine(), legacy_log.OnExit()) ||
+        !legacy_log.WaitForExit(0, {"    发送进度：0.00s / 12.00s", "    发送进度：12.00s / 12.00s",
+                                  "    转录进度: 12.00s", "final line without newline"})) {
+        return Fail("Carriage-return progress did not arrive as individual UTF-8 records");
     }
 }

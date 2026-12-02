@@ -39,3 +39,20 @@ void TrayController::Destroy() {
     callback_msg_ = 0;
     version_four_ = false;
 }
+
+POINT TrayController::MenuAnchor() const noexcept {
+    POINT cursor{};
+    const bool has_cursor = GetCursorPos(&cursor) != FALSE;
+    NOTIFYICONIDENTIFIER icon{};
+    icon.cbSize = sizeof(icon);
+    icon.hWnd = nid_.hWnd;
+    icon.uID = nid_.uID;
+
+    RECT bounds{};
+    if (SUCCEEDED(Shell_NotifyIconGetRect(&icon, &bounds)) &&
+        (!has_cursor || !PtInRect(&bounds, cursor))) {
+        // Keyboard requests should open next to the icon, wherever Explorer placed it.
+        return {bounds.left, bounds.bottom};
+    }
+    return cursor;
+}

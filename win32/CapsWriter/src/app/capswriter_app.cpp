@@ -12,8 +12,17 @@
 
 namespace fs = std::filesystem;
 
+namespace {
+void PostLog(HWND window, std::string line) {
+    auto text = std::make_unique<std::string>(std::move(line));
+    if (PostMessageW(window, CapsWriterApp::WM_APP_LOG, reinterpret_cast<WPARAM>(text.get()), 0)) {
+        text.release();
+    }
+}
+}
+
 CapsWriterApp::CapsWriterApp() = default;
-CapsWriterApp::~CapsWriterApp() = default;
+CapsWriterApp::~CapsWriterApp() { Shutdown(); }
 
 // ---------------------------------------------------------------------------
 // Tray
@@ -189,15 +198,7 @@ void CapsWriterApp::RefreshModels() {
     default_model_id = resolve_default_model(paths_.root_dir, models);
 }
 
-// The batch CLI owns model preparation, the configured endpoint, and the lifetime
-// of any server it starts. Launching another server here would bypass that policy.
-void CapsWriterApp::StartBatch(const std::wstring& target,
-                                const std::wstring& model_id,
-                                bool recursive, bool split_long, bool force,
-                                bool hidden, bool start_server, bool stop_server) {
-    if (batch_proc_ && batch_proc_->running()) return;
-
-    batch_proc_ = std::make_unique<ProcessManager>();
+ProcessConfig CapsWriterApp::BatchHelperCommand() const {
     ProcessConfig cfg;
     cfg.exe = paths_.batch_exe;
     cfg.working_dir = paths_.root_dir;
@@ -206,6 +207,39 @@ void CapsWriterApp::StartBatch(const std::wstring& target,
     } else if (paths_.batch_needs_install_root) {
         cfg.args = {L"--install-root", paths_.root_dir};
     }
+    return cfg;
+}
+
+void CapsWriterApp::WarmUpDefaultModel() {
+    auto command = BatchHelperCommand();
+    command.args.insert(command.args.end(), {L"--prepare", L"--model", default_model_id});
+    const HWND window = msg_target_;
+    prepare_proc_ = std::make_unique<ProcessManager>();
+    prepared_server_.clear();
+    if (!prepare_proc_->Start(command, [this, window](std::string line) {
+            constexpr std::string_view prefix = "prepared-server ";
+            if (line.starts_with(prefix)) {
+                prepared_server_ = line.substr(prefix.size());
+                return;
+            }
+            PostLog(window, std::move(line));
+        }, [window](int code) {
+            PostMessageW(window, WM_APP_PREPARE_EXIT, 0, static_cast<LPARAM>(code));
+        })) {
+        PostLog(window, "ERROR 无法启动默认模型准备程序，请检查批量转录助手。");
+        PostMessageW(window, WM_APP_PREPARE_EXIT, 0, 1);
+    }
+}
+
+// The batch CLI owns the configured endpoint and the lifetime of any server it starts.
+void CapsWriterApp::StartBatch(const std::wstring& target,
+                                const std::wstring& model_id,
+                                bool recursive, bool split_long, bool force,
+                                bool hidden, bool start_server, bool stop_server) {
+    if ((prepare_proc_ && prepare_proc_->running()) || (batch_proc_ && batch_proc_->running())) return;
+
+    batch_proc_ = std::make_unique<ProcessManager>();
+    ProcessConfig cfg = BatchHelperCommand();
     // The option terminator keeps paths distinct from command switches.
     if (!model_id.empty()) {
         cfg.args.push_back(L"--model");
@@ -216,22 +250,26 @@ void CapsWriterApp::StartBatch(const std::wstring& target,
     if (force) cfg.args.push_back(L"--force");
     if (hidden) cfg.args.push_back(L"--hidden");
     if (!start_server) cfg.args.push_back(L"--no-start-server");
-    if (stop_server) cfg.args.push_back(L"--stop-server");
+    if (stop_server) {
+        cfg.args.push_back(L"--stop-server");
+        // Acquire the process state after the pipe reader has recorded the token.
+        if (prepare_proc_ && !prepare_proc_->running() && !prepared_server_.empty()) {
+            cfg.args.push_back(L"--prepared-server");
+            cfg.args.emplace_back(prepared_server_.begin(), prepared_server_.end());
+        }
+    }
     cfg.args.push_back(L"--");
     cfg.args.push_back(target);
 
     const HWND target_window = msg_target_;
     auto show_log = [target_window](std::string line) {
-        auto text = std::make_unique<std::string>(std::move(line));
-        if (PostMessageW(target_window, WM_APP_LOG, reinterpret_cast<WPARAM>(text.get()), 0)) {
-            text.release();
-        }
+        PostLog(target_window, std::move(line));
     };
     if (!batch_proc_->Start(cfg, show_log, [target_window](int code) {
             PostMessageW(target_window, WM_APP_EXIT, 0, static_cast<LPARAM>(code));
         })) {
         show_log("ERROR 无法启动批量转录。请检查 batch_transcribe.exe 或 Python 环境。");
-        PostMessageW(target_window, WM_APP_EXIT, 0, 1);
+        PostMessageW(target_window, WM_APP_EXIT, 0, 2);
     }
 }
 
@@ -254,6 +292,12 @@ bool CapsWriterApp::OpenLogDir(HWND owner) const {
 bool CapsWriterApp::OpenHotwordsFile(HWND owner) const {
     const auto path = fs::path(paths_.root_dir) / L"hot.txt";
     std::error_code error;
+    if (!fs::exists(path, error) && !error) {
+        const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        CloseHandle(file);
+    }
     if (!fs::is_regular_file(path, error)) return false;
     return reinterpret_cast<INT_PTR>(
         ShellExecuteW(owner, L"open", path.c_str(), nullptr, paths_.root_dir.c_str(), SW_SHOW)) > 32;
@@ -264,6 +308,7 @@ bool CapsWriterApp::OpenHotwordsFile(HWND owner) const {
 // ---------------------------------------------------------------------------
 
 void CapsWriterApp::Shutdown() {
+    if (prepare_proc_) { prepare_proc_->Stop(2000); prepare_proc_.reset(); }
     if (batch_proc_)    { batch_proc_->Stop(2000); batch_proc_.reset(); }
     tray_.reset();
 }

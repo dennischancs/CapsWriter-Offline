@@ -37,6 +37,7 @@ add_executable(capswriter WIN32
     src/app/install_paths.cpp
 
     src/window/main_frame.cpp
+    src/window/log_view.cpp
 
     src/tray/tray_controller.cpp
     src/tray/tray_menu.cpp
@@ -96,6 +97,14 @@ if(BUILD_TESTING)
     )
     target_include_directories(capswriter_model_test PRIVATE src)
     add_test(NAME model_catalog COMMAND capswriter_model_test)
+
+    add_executable(capswriter_progress_test
+        tests/progress_test.cpp
+        src/shellcore/progress.cpp
+        src/shellcore/shellcore.cpp
+    )
+    target_include_directories(capswriter_progress_test PRIVATE src)
+    add_test(NAME batch_progress COMMAND capswriter_progress_test)
 
     add_executable(capswriter_config_test
         tests/config_bridge_test.cpp

@@ -1,0 +1,143 @@
+#include "window/log_view.h"
+
+#include <algorithm>
+#include <windowsx.h>
+
+namespace {
+constexpr int kMaxText = 512 * 1024;
+constexpr int kRetainedText = 384 * 1024;
+constexpr int kMaxLine = 16 * 1024;
+
+std::wstring LogLine(std::wstring_view text) {
+    // Bound the text passed to the control, even if one backend line is enormous.
+    std::wstring line(text.substr(0, kMaxLine - 3));
+    if (text.size() > line.size()) {
+        if (IS_HIGH_SURROGATE(line.back())) line.pop_back();
+        line.push_back(L'…');
+    }
+    for (auto& ch : line) {
+        if (ch == L'\r' || ch == L'\n') ch = L' ';
+        if (ch == L'\0') ch = L'\ufffd';
+    }
+    line += L"\r\n";
+    return line;
+}
+
+int MovedOffset(int offset, int first, int last, int length) {
+    if (offset <= first) return offset;
+    if (offset >= last) return offset + length - (last - first);
+    return first + std::min(offset - first, length);
+}
+}
+
+void CLogView::CreateLog(HWND parent) {
+    CreateEx(0, WC_EDITW, L"", WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP |
+        WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL,
+        0, 0, 0, 0, parent, nullptr);
+    LimitText(kMaxText + kRetainedText);
+    SetMargins(6, 6);
+}
+
+size_t CLogView::AppendLine(std::wstring_view text) {
+    const auto line = LogLine(text);
+    const size_t id = first_id_ + line_ends_.size();
+    const size_t end = line_ends_.empty() ? first_offset_ : line_ends_.back();
+    const int length = static_cast<int>(end - first_offset_);
+    line_ends_.push_back(end + line.size());
+    ReplaceText(length, length, line);
+    TrimLog();
+    return id;
+}
+
+bool CLogView::ReplaceLine(size_t id, std::wstring_view text) {
+    if (id < first_id_ || id - first_id_ >= line_ends_.size()) return false;
+    const size_t index = id - first_id_;
+    const size_t start = index == 0 ? first_offset_ : line_ends_[index - 1];
+    const size_t old_length = line_ends_[index] - start;
+    const auto line = LogLine(text);
+    for (size_t i = index; i < line_ends_.size(); ++i) {
+        line_ends_[i] = line_ends_[i] - old_length + line.size();
+    }
+    const int first = static_cast<int>(start - first_offset_);
+    ReplaceText(first, first + static_cast<int>(old_length), line);
+    TrimLog();
+    return true;
+}
+
+void CLogView::ReplaceText(int first, int last, const std::wstring& text) {
+    int selection_start = 0;
+    int selection_end = 0;
+    GetSel(selection_start, selection_end);
+
+    const int visible_start = LineIndex(GetFirstVisibleLine());
+    SCROLLINFO scroll{sizeof(scroll), SIF_PAGE | SIF_POS | SIF_RANGE};
+    const bool has_scroll = ::GetScrollInfo(GetHwnd(), SB_VERT, &scroll) != FALSE;
+    const bool following = selection_start == selection_end && ::GetCapture() != GetHwnd() &&
+        (!has_scroll || scroll.nPos + static_cast<int>(scroll.nPage) >= scroll.nMax);
+
+    SetSel(first, last, FALSE);
+    // The edit control permits programmatic replacement when read-only.
+    ReplaceSel(text.c_str(), FALSE);
+    const int length = static_cast<int>(text.size());
+    SetSel(MovedOffset(selection_start, first, last, length),
+           MovedOffset(selection_end, first, last, length), FALSE);
+
+    if (following) {
+        SendMessage(WM_VSCROLL, SB_BOTTOM, 0);
+    } else {
+        const int offset = MovedOffset(visible_start, first, last, length);
+        const int target_line = LineFromChar(offset);
+        LineScroll(target_line - GetFirstVisibleLine());
+    }
+}
+
+void CLogView::TrimLog() {
+    const size_t end = line_ends_.back();
+    if (end - first_offset_ <= kMaxText) return;
+
+    const size_t old_start = first_offset_;
+    while (end - first_offset_ > kRetainedText) {
+        first_offset_ = line_ends_.front();
+        line_ends_.pop_front();
+        ++first_id_;
+    }
+    ReplaceText(0, static_cast<int>(first_offset_ - old_start), L"");
+}
+
+void CLogView::ShowCopyMenu(LPARAM lparam) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    SetFocus();
+    POINT anchor{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+    if (anchor.x == -1 && anchor.y == -1) {
+        anchor = {8, 8};
+        ::ClientToScreen(GetHwnd(), &anchor);
+    }
+
+    int first = 0;
+    int last = 0;
+    GetSel(first, last);
+    constexpr int copy = 1;
+    constexpr int select_all = 2;
+    AppendMenuW(menu, MF_STRING | (first == last ? MF_GRAYED : MF_ENABLED), copy, L"复制(&C)");
+    AppendMenuW(menu, MF_STRING | (line_ends_.empty() ? MF_GRAYED : MF_ENABLED),
+                select_all, L"全选(&A)");
+    const int selected = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                          anchor.x, anchor.y, GetHwnd(), nullptr);
+    DestroyMenu(menu);
+    if (selected == copy) SendMessage(WM_COPY, 0, 0);
+    if (selected == select_all) SetSel(0, -1, FALSE);
+}
+
+LRESULT CLogView::WndProc(UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == WM_CONTEXTMENU) {
+        ShowCopyMenu(lparam);
+        return 0;
+    }
+    if (msg == WM_CHAR && wparam == 1) { // Ctrl+A
+        SetSel(0, -1, FALSE);
+        return 0;
+    }
+    return CEdit::WndProc(msg, wparam, lparam);
+}

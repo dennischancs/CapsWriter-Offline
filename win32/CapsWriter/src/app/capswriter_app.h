@@ -12,6 +12,7 @@
 
 class TrayController;
 class ProcessManager;
+struct ProcessConfig;
 
 // Lamp color state (for the colored CStatic indicator).
 enum class Lamp { Red = 1, Yellow = 2, Green = 3 };
@@ -28,6 +29,7 @@ public:
     // Resolve exe paths + refresh models on startup.
     bool ResolveToolPaths();
     void RefreshModels();
+    void WarmUpDefaultModel();
 
     // Start / Stop batch transcription — called by MainFrame button handlers.
     void StartBatch(const std::wstring& target,
@@ -63,6 +65,7 @@ public:
     static constexpr UINT WM_APP_BATCH_STARTED  = WM_USER + 220;
     static constexpr UINT WM_APP_BATCH_DONE     = WM_USER + 221;
     static constexpr UINT WM_APP_BATCH_FAILED   = WM_USER + 222;
+    static constexpr UINT WM_APP_PREPARE_EXIT   = WM_USER + 223;
 
     // Lamp command helper.
     static Lamp IntToLamp(int v) {
@@ -86,8 +89,11 @@ public:
 
 private:
     static std::wstring ParseCommandLineRoot();
+    ProcessConfig BatchHelperCommand() const;
     std::unique_ptr<TrayController> tray_;
+    std::unique_ptr<ProcessManager> prepare_proc_;
     std::unique_ptr<ProcessManager> batch_proc_;
+    std::string prepared_server_;  // Written by the warmup reader before its exit callback.
     ToolPaths paths_;
     HWND msg_target_ = nullptr;
 

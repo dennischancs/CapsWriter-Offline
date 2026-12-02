@@ -33,6 +33,7 @@ public:
         // Make visible.
         m_frame.ShowWindow(SW_SHOW);
         m_frame.UpdateWindow();
+        m_frame.BeginModelWarmup();
 
         return TRUE;
     }

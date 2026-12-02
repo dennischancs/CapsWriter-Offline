@@ -204,18 +204,17 @@ void ProcessManager::PipeReaderThread() {
 
         pending.append(buf.data(), bytes_read);
 
-        // Split on '\n', yield each line to UI. Keep trailing partial.
+        // Older clients update the terminal in place with a bare carriage
+        // return. Forward each update so the GUI can edit its progress row.
+        // Skipping empty records also handles CRLF split across reads.
         size_t pos = 0;
         while (true) {
-            size_t nl = pending.find('\n', pos);
-            if (nl == std::string::npos) break;
-            std::string line = pending.substr(pos, nl - pos);
-            // Drop trailing '\r' if present.
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (!line.empty() && on_line_) {
-                on_line_(std::move(line));
+            const size_t end = pending.find_first_of("\r\n", pos);
+            if (end == std::string::npos) break;
+            if (end > pos && on_line_) {
+                on_line_(pending.substr(pos, end - pos));
             }
-            pos = nl + 1;
+            pos = end + 1;
         }
         if (pos > 0) pending.erase(0, pos);
     }

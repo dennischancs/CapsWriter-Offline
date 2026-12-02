@@ -33,7 +33,8 @@ try {
         '--hidden-import', 'markdown',
         '--hidden-import', 'tkhtmlview', '--hidden-import', 'pyclip',
         '--hidden-import', 'pynput', '--hidden-import', 'sounddevice',
-        '--hidden-import', 'ollama', '--hidden-import', 'openai'
+        '--hidden-import', 'ollama', '--hidden-import', 'openai',
+        '--hidden-import', 'keyboard', '--hidden-import', 'requests'
     )
     & $Python @common @batchOptions batch_transcribe.py
     & $Python @common --name config_form --add-data "${variant}:server/engines/mlx" core/tools/config_form.py
