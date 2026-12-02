@@ -1,6 +1,7 @@
 """Build and verify the Windows x64 GUI update ZIP."""
 
 import argparse
+import ctypes
 from hashlib import file_digest
 from pathlib import Path
 from struct import unpack
@@ -9,20 +10,6 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 
 REPO = Path(__file__).resolve().parents[1]
-PYTHON_HELPERS = (
-    "batch_transcribe.py",
-    "capswriter_windows_server_guard.py",
-    "capswriter_windows_server_job.py",
-    "core/tools/config_form.py",
-)
-REQUIREMENTS = "requirements-win-gui.txt"
-SERVER_OVERLAY = (
-    "core/server/engines/windows_models.py",
-    "core/server/engines/factory.py",
-    "core/server/worker/check_model.py",
-    "core/server/worker/model_loader.py",
-    "core/server/worker/process_manager.py",
-)
 
 
 def check_exe(path):
@@ -36,6 +23,24 @@ def check_exe(path):
         executable.seek(unpack("<I", offset)[0])
         if executable.read(6) != b"PE\x00\x00\x64\x86":
             raise ValueError(f"Expected a Windows x64 executable: {path}")
+    # Map the executable as data so this validation never runs its entry point.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.LoadLibraryExW.argtypes = (ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_ulong)
+    kernel.LoadLibraryExW.restype = ctypes.c_void_p
+    kernel.FindResourceW.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+    kernel.FindResourceW.restype = ctypes.c_void_p
+    kernel.SizeofResource.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    kernel.SizeofResource.restype = ctypes.c_ulong
+    kernel.FreeLibrary.argtypes = (ctypes.c_void_p,)
+    module = kernel.LoadLibraryExW(str(path.resolve()), None, 0x02)  # LOAD_LIBRARY_AS_DATAFILE
+    if not module:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        resource = kernel.FindResourceW(module, 501, 10)  # ID 501, RT_RCDATA
+        if not resource or not kernel.SizeofResource(module, resource):
+            raise ValueError(f"No embedded Windows GUI runtime: {path}")
+    finally:
+        kernel.FreeLibrary(module)
 
 
 def sha256(path):
@@ -46,8 +51,6 @@ def sha256(path):
 def package_gui(gui, output):
     files = {
         "CapsWriter.exe": gui,
-        **{name: REPO / name for name in (*PYTHON_HELPERS, *SERVER_OVERLAY)},
-        REQUIREMENTS: REPO / REQUIREMENTS,
         "README.md": REPO / "docs/windows-gui-install.md",
         "windows-qwen-models.md": REPO / "docs/windows-qwen-models.md",
     }

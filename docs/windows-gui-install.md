@@ -4,27 +4,11 @@ Windows 图形界面适用于 Windows 10/11 x64，提供批量转录、常用设
 
 ## 安装
 
-1. 准备官方 CapsWriter-Offline v2.6 Windows x64 完整包。解压后应有 `start_server.exe`、`core`、`internal`、`config_client.py` 和 `config_server.py`。[下载完整包](https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/v2.6/CapsWriter-Offline-20260914.zip)
-2. 从托盘退出正在运行的 CapsWriter，并关闭 `start_server.exe` 和 `start_client.exe`。如需回退，可先备份下面表中已有的同名文件。
-3. 将图形界面更新 ZIP 的内容解压到 `start_server.exe` 所在目录。合并 `core` 文件夹并替换 ZIP 中的同名文件，保留原有的 `config_client.py`、`config_server.py`、热词和模型。保留 v2.6 自带的 `core/server/engines/llama/llama.py`、同目录下的 `bin` 和其中的 DLL。包装器和 DLL 需要配套使用。
-4. 准备可通过 `PATH` 运行的 Windows x64 Python。打开终端，进入 `start_server.exe` 所在目录，执行 `python -m pip install -r requirements-win-gui.txt`。如果使用安装目录下的 `.venv`，执行 `.venv\Scripts\python.exe -m pip install -r requirements-win-gui.txt`。
-5. 安装 FFmpeg，把它的 `bin` 添加到 Windows `PATH`。在新开的终端运行 `ffmpeg -version` 和 `ffprobe -version` 确认可用，再启动 `CapsWriter.exe`。如果提示选择安装目录，选中 `start_server.exe` 所在的文件夹。
+已有 CapsWriter-Offline v2.6 Windows x64 的用户，从更新 ZIP 复制 `CapsWriter.exe` 到 `start_server.exe` 和 `start_client.exe` 所在目录，双击即可使用。新用户先下载并解压[官方完整包](https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/v2.6/CapsWriter-Offline-20260914.zip)，再按下方说明安装至少一个模型。
 
-| 文件 | 用途 |
-| --- | --- |
-| `CapsWriter.exe` | 批量转录、设置和托盘界面 |
-| `batch_transcribe.py` | 调用服务端转录文件 |
-| `core/tools/config_form.py` | 读取和保存配置 |
-| `capswriter_windows_server_guard.py`、`capswriter_windows_server_job.py` | 复用后台服务并管理进程组 |
-| `requirements-win-gui.txt` | 两个 Python 脚本的运行依赖 |
-| `core/server/engines/windows_models.py`、`core/server/engines/factory.py` | 查找并加载 Windows 模型 |
-| `core/server/worker/check_model.py`、`core/server/worker/model_loader.py`、`core/server/worker/process_manager.py` | 检查模型文件、加载启动时指定的模型并记录实际规格 |
-| `README.md` | 本安装说明 |
-| `windows-qwen-models.md` | 新增 Qwen 权重的来源、转换方法与校验值 |
+GUI 自带 Python 和辅助代码，第一次启动会把这些组件展开到当前用户的本地应用数据目录。GUI 自动使用原目录的配置、热词和模型，并复用已有后台服务。若把 GUI 放在其他位置，首次启动时选择原版安装目录，之后会自动使用该目录。
 
-GUI 更新 ZIP 内的可执行文件是 `CapsWriter.exe`。官方完整包继续提供 `start_server.exe` 和 `start_client.exe`。批量转录和设置由 GUI 通过 Python 直接运行对应脚本。模型和 FFmpeg 单独安装。
-
-从测试候选版升级时，可在退出 GUI 后移走旧的 `batch_transcribe.exe` 和 `config_form.exe`。如果提示缺少 Python 或脚本，按提示检查 `PATH` 或重新解压整个更新 ZIP 到服务端目录。
+转录音视频时，GUI 直接运行原版安装目录中的 `FFmpeg.exe`。已有该文件的用户只需加入 `CapsWriter.exe`。如果目录里没有 `FFmpeg.exe`，请把它放到 `start_server.exe` 同目录。GUI 无需系统 Python、`ffprobe.exe` 或 PATH 设置。
 
 ## 模型
 
@@ -39,7 +23,7 @@ GUI 更新 ZIP 内的可执行文件是 `CapsWriter.exe`。官方完整包继续
 
 新增规格的上游下载地址、生成命令和源文件校验值见[模型说明](windows-qwen-models.md)。
 
-批量转录页的「自动（优先使用后台服务）」会先使用已有的 CapsWriter 服务。需要启动 Qwen 服务时，自动规格依次查找 1.7B 6bit、原版 1.7B 和 0.6B MXFP4。也可从下拉框选择已安装的模型，由本机同一安装的服务端在转录时切换。设置页可以保存默认模型。
+批量转录页的「自动（优先使用后台服务）」会先使用已有的 CapsWriter 服务。需要启动 Qwen 服务时，自动规格依次查找 1.7B 6bit、原版 1.7B 和 0.6B MXFP4。也可从下拉框选择已安装的模型，或在设置页保存默认模型。原版服务端需要兼容组件时，GUI 会在本地缓存中准备它们，继续读取原目录的模型。
 
 ## GPU 加速
 

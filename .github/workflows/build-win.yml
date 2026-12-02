@@ -18,25 +18,43 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+      - name: Install build dependencies
+        run: python -m pip install -r requirements-win-gui.txt pyinstaller==6.22.3
+      - name: Build embedded GUI runtime
+        run: python scripts/build-win-runtime.py --output build/runtime/capswriter-runtime.bin
       - name: Build native GUI
         shell: pwsh
         run: |
-          cmake -S win32/CapsWriter -B build/gui -G "Visual Studio 18 2026" -A x64
+          $payload = (Resolve-Path build/runtime/capswriter-runtime.bin).Path
+          cmake -S win32/CapsWriter -B build/gui -G "Visual Studio 18 2026" -A x64 "-DCAPSWRITER_RUNTIME_PAYLOAD:FILEPATH=$payload"
           cmake --build build/gui --config Release --parallel
       - name: Test native process handling
         run: ctest --test-dir build/gui -C Release --output-on-failure --no-tests=error
-      - name: Install Python dependencies
-        run: python -m pip install -r requirements-win-gui.txt
       - name: Test Windows batch backend
         env:
           PYTHONIOENCODING: utf-8
         run: python -X utf8 -m unittest discover -s tests -p "*_test.py" -v
-      - name: Build supplementary GUI package
+      - name: Test the single-file GUI on the original Windows installation
         shell: pwsh
         run: |
+          $upstream = 'https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/v2.6/CapsWriter-Offline-20260914.zip'
+          curl.exe --fail --silent --show-error --location --retry 3 $upstream --output build/upstream.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash build/upstream.zip -Algorithm SHA256).Hash -ne '40A46100E2B221ED487D85AA923A38F8F722090BF1FA86975B701BACEAFBB6F4') {
+            throw 'The official v2.6 Windows archive failed checksum verification.'
+          }
+          $mediaTool = 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip'
+          curl.exe --fail --silent --show-error --location --retry 3 $mediaTool --output build/ffmpeg-test.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash build/ffmpeg-test.zip -Algorithm SHA256).Hash -ne 'B9BBBB3ACECE000CBEEC994F856649354E52C773807841E78908374B24D658FD') {
+            throw 'The FFmpeg test fixture failed checksum verification.'
+          }
+          Expand-Archive -LiteralPath build/ffmpeg-test.zip -DestinationPath build/ffmpeg-test
+          $ffmpeg = (Get-ChildItem build/ffmpeg-test -Filter ffmpeg.exe -File -Recurse).FullName
           python scripts/package-win-gui.py --gui build/gui/Release/capswriter.exe --output build/CapsWriter-Windows-GUI-x64.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Expand-Archive -LiteralPath build/CapsWriter-Windows-GUI-x64.zip -DestinationPath build/gui-package
-          python scripts/smoke-win-gui-helpers.py build/gui-package
+          python -X utf8 scripts/smoke-win-gui-helpers.py build/gui-package build/upstream.zip $ffmpeg
       - name: Upload verified GUI update ZIP
         uses: actions/upload-artifact@v4
         with:

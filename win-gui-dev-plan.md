@@ -14,8 +14,8 @@
 | 业务层 | 纯 C++20 函数库（shellcore + process_manager） | 无 UI 绑定，Swift ShellCore 逐行翻译 |
 | 进程管理 | CreateProcessW + 匿名管道 + CreateToolhelp32Snapshot | Windows 原生 API |
 | 托盘 | Shell_NotifyIconW + TrackPopupMenuW | Windows 原生 API |
-| 配置桥接 | CreateProcessW 调 `python -m core.tools.config_form` | stdin/stdout JSON |
-| Python 后端 | 不动核心引擎，GUI 只做子进程调用 | start_server.py / batch_transcribe.py / config_form.py |
+| 配置桥接 | 内置运行组件执行 `config dump` 或 `config apply` | stdin/stdout JSON |
+| Windows 发布 | 一个 `CapsWriter.exe`，首次运行将内置 Python 组件解包到用户缓存 | 继续使用原版 `start_server.exe`、配置、模型和同目录 `FFmpeg.exe` |
 
 **为什么放弃 Direct2D 自绘**：
 - 自绘控件开发量大（10 个控件都要手写 Draw、Layout、Hit-test、Scroll）
@@ -160,7 +160,7 @@ Window 启动
        │       └── NO  → launchPrepare()
        │
        └── launchPrepare()
-            ├── CreateProcessW: python -u batch_transcribe.py --prepare
+            ├── 内置运行组件：batch --install-root <安装目录> --prepare
             ├── 匿名管道 Redirected stdout → ReadFile 异步线程
             │   └── WM_APP_LOG → MainFrame::HandleAppMessage
             │        ├── plain_log_line() → 去 ANSI 转义码
@@ -183,7 +183,7 @@ Window 启动
        │
        └── ProcessManager::Start(batchArguments(...))
             ├── busy = true, 发 WM_APP_BATCH_STARTED
-            ├── CreateProcessW (python -u batch_transcribe.py, args)
+           ├── CreateProcessW (CapsWriterRuntime.exe batch --install-root <安装目录>, args)
             ├── 同上异步管道读 stdout
             └── 进程退出 → WM_APP_BATCH_DONE / WM_APP_BATCH_FAILED
 ```
@@ -221,6 +221,8 @@ Window 启动
 ---
 
 ## 四、Python CLI 完整签名
+
+以下示例保留源码及 macOS CLI 签名。Windows 发布版通过内置组件承载相同 CLI，并把 `FFmpeg.exe` 的路径固定到原安装目录。
 
 ### 4.1 prepare
 
@@ -331,13 +333,13 @@ Windows 版根据 `config_server.py` 的模型路径检查所需的非空 ONNX /
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
 │  capswriter.exe (C++20, Win32++, 零自绘)                               │
-│  产物: 567.5 KB (Release)                                             │
+│  Release 在 EXE 资源中内置 Python 和辅助模块                         │
 │                                                                       │
 │  ┌─ wWinMain → CCapsWriterWinApp ──────────────────────────────────┐ │
 │  │  [wxx_setup.h 必须第一个 include]                                  │ │
 │  │  ├─ SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)           │ │
 │  │  ├─ InitCommonControlsEx(ICC_TAB|PROGRESS|LISTVIEW|STANDARD|BAR) │ │
-│  │  ├─ app.ResolveToolPaths() → exe 优先 / python fallback           │ │
+│  │  ├─ app.ResolveToolPaths() → 安装目录和内置运行组件                │ │
 │  │  ├─ app.RefreshModels()                                           │ │
 │  │  ├─ m_frame.Create() → CreateWindowExW(MDICLIENT 基类)           │ │
 │  │  ├─ m_frame.ShowWindow(SW_SHOW)                                    │ │
@@ -420,10 +422,10 @@ Windows 版根据 `config_server.py` 的模型路径检查所需的非空 ONNX /
 │  │  端口探测: is_port_open() (socket + connect + 400ms timeout)     │ │
 │  └───────────────────────────────────────────────────────────────────┘ │
 │                                                                       │
-│  ┌─ ConfigBridge (骨架) ────────────────────────────────────────────┐ │
-│  │  CreateProcessW(python.exe, "-m core.tools.config_form dump")    │ │
+│  ┌─ ConfigBridge ───────────────────────────────────────────────────┐ │
+│  │  CreateProcessW(CapsWriterRuntime.exe, "config dump")           │ │
 │  │    → pipes stdout (JSON) → parse → Edit 字段                      │ │
-│  │  CreateProcessW(python.exe, "-m core.tools.config_form apply")   │ │
+│  │  CreateProcessW(CapsWriterRuntime.exe, "config apply")          │ │
 │  │    → pipes stdin → WriteFile → WaitForSingleObject                │ │
 │  └───────────────────────────────────────────────────────────────────┘ │
 │                                                                       │
@@ -431,7 +433,7 @@ Windows 版根据 `config_server.py` 的模型路径检查所需的非空 ONNX /
 │  │  is_port_open / prepare_succeeded / plain_log_line                │ │
 │  │  stamp_line_now / log_line_visible / strip_trailing_punctuation   │ │
 │  │  installed_model_choices / read_model_choice / write_model_choice │ │
-│  │  find_repository_root / resolve_python                            │ │
+│  │  查找完整模型与配置中的默认模型                                  │ │
 │  │  collect_descendant_pids / is_start_server                        │ │
 │  │  progress::ProgressLog::edit / update_batch_count                 │ │
 │  └───────────────────────────────────────────────────────────────────┘ │
@@ -439,7 +441,7 @@ Windows 版根据 `config_server.py` 的模型路径检查所需的非空 ONNX /
 │                        │  CreateProcessW (STARTF_USESTDHANDLES, CREATE_NO_WINDOW)
 │                        ▼
 │  ┌──────────────────────────────────────────────────────────────────────┐
-│  │  start_server.exe / python.exe (运行 batch_transcribe.py)             │
+│  │  CapsWriterRuntime.exe → 原版 start_server.exe、同目录 FFmpeg.exe   │
 │  │  └── core/server/ (ONNX Runtime / MLX / GGUF 引擎)                  │
 │  │  └── core/protocol.py (WebSocket JSON 协议)                         │
 │  │  └── config_client.py / config_server.py                            │
@@ -478,24 +480,22 @@ target_include_directories(capswriter PRIVATE
 ### 7.2 构建命令
 
 ```powershell
-# 首次 configure
-cmake -B build -G "Visual Studio 18 2026" -A x64
-
-# Release 构建
-cmake --build build --config Release
-
-# 产物
-# build/Release/capswriter.exe (567.5 KB)
+python -m pip install -r requirements-win-gui.txt pyinstaller==6.22.3
+python scripts/build-win-runtime.py --output build/runtime/capswriter-runtime.bin
+$payload = (Resolve-Path build/runtime/capswriter-runtime.bin).Path
+cmake -S win32/CapsWriter -B build/gui -G "Visual Studio 18 2026" -A x64 "-DCAPSWRITER_RUNTIME_PAYLOAD:FILEPATH=$payload"
+cmake --build build/gui --config Release
+python scripts/package-win-gui.py --gui build/gui/Release/capswriter.exe --output build/CapsWriter-Windows-GUI-x64.zip
 ```
 
 ### 7.3 运行
 
 ```powershell
-# 自动探测后端
-.\build\Release\capswriter.exe
+# 复制到原安装目录后双击，或在该目录运行
+.\CapsWriter.exe
 
 # 指定后端根目录
-.\build\Release\capswriter.exe --root "D:\tools\smalltools\CapsWriter-Offline"
+.\build\gui\Release\capswriter.exe --root "D:\tools\smalltools\CapsWriter-Offline"
 ```
 
 ### 7.4 DPI 处理
@@ -593,7 +593,7 @@ SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 | 日志 | 原生控件测试验证了四档即时筛选、切回 DEBUG 恢复明细、选区和容量限制。发送和转录各自更新当前进度行，切换等级时仍保留条数和状态更新。 |
 | 进程与模型 | 官方 v2.6 后端验证了 SenseVoice 实际转录并生成有效 SRT、TXT、JSON。重复准备和连续转录复用同一监听 PID 及进程组。跨安装目录的官方 v2.6 服务在端口尚未监听时被识别并等待，转录后仍为同一个监听 PID 和同一组四个进程。显式停止自己启动的服务后整组退出，重新启动和停止再次通过。Qwen3-ASR 用 Qwen3-ForcedAligner 生成了逐词时间戳。官方 v2.6 对最后一条 SRT 字幕的结束时间采用估算，可能超过音频时长。 |
 | 新增 Qwen 模型 | 在 v2.6 安装上叠加更新包，自动加载 1.7B 6bit，验证了真实 TXT、SRT、JSON、6bit 与 0.6B MXFP4 双向切换、重复任务复用、缺少 6bit 时回退及整组停止。任务选模保留原服务端设置。GPU 加速的速率、内存和字错率见 [Windows Qwen3-ASR 模型](docs/windows-qwen-models.md#gpu-实测)。 |
-| ZIP | 更新包提供 `CapsWriter.exe`、Python 脚本和依赖清单。Windows 打包冒烟覆盖解压后的配置读写、端口检测与中文路径扫描。安装条件见 [Windows 图形界面](docs/windows-gui-install.md)。 |
+| ZIP | 更新包只包含 `CapsWriter.exe` 和两份说明。Windows 持续集成在原版 v2.6 目录中只复制 GUI、移除 PATH 中的应用路径，并单独放入一个 `FFmpeg.exe`，验证设置和媒体转录。安装条件见 [Windows 图形界面](docs/windows-gui-install.md)。 |
 
 本地原生与 Python 回归覆盖安装检查、模型发现、并发复用、旧版启动失败恢复及分端口隔离。旧版跨目录服务在监听前需要可静态读取的配置，否则等它开始监听后才能识别。发布包需要通过对应提交的 Windows x64 打包验证和 macOS 批量后端回归。
 

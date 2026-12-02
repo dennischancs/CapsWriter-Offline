@@ -54,9 +54,7 @@ bool WriteNewFile(const fs::path& path, std::span<const BYTE> bytes) {
 
 bool IsReady(const fs::path& root) {
     return PlainPath(root, true) && PlainPath(root / kComplete, false) &&
-        PlainPath(root / kExecutable, false) && PlainPath(root / L"_internal", true) &&
-        PlainPath(root / L"media", true) && PlainPath(root / L"media/ffmpeg.exe", false) &&
-        PlainPath(root / L"media/ffprobe.exe", false);
+        PlainPath(root / kExecutable, false) && PlainPath(root / L"_internal", true);
 }
 
 std::span<const BYTE> RuntimeResource() {

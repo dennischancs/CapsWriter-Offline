@@ -106,7 +106,9 @@ CapsWriter 的特别之处在于追求：
 
 ## 🎬 快速开始
 
-1.  **准备环境**：确保安装了 [VC++ 运行库](https://learn.microsoft.com/zh-cn/cpp/windows/latest-supported-vc-redist)。若要使用文件转录功能，还需安装 [ffmpeg](https://ffmpeg.org/download.html) 并确保其在系统 PATH 中。
+将 Windows 批量转录图形界面的 `CapsWriter.exe` 放到官方 v2.6 的 `start_server.exe` 和 `start_client.exe` 同目录即可启动。GUI 自带 Python，转录时调用同目录的 `FFmpeg.exe`。见 [Windows 图形界面](docs/windows-gui-install.md)。
+
+1.  **准备环境**：确保安装了[原版后端所需的 VC++ 运行库](https://learn.microsoft.com/zh-cn/cpp/windows/latest-supported-vc-redist)。若用原版命令行客户端转录文件，请安装 [FFmpeg](https://ffmpeg.org/download.html) 并将其加入 PATH。
 2.  **下载解压**：下载 [Latest Release](https://github.com/HaujetZhao/CapsWriter-Offline/releases/latest) 里的软件本体，再到 [Models Release](https://github.com/HaujetZhao/CapsWriter-Offline/releases/tag/models) 下载模型压缩包，将模型解压，放入 `models` 文件夹中对应模型的文件夹里。
 3.  **启动服务**：双击 `start_server.exe`，**它会自动最小化到托盘菜单**。
 4.  **启动听写**：双击 `start_client.exe`，**它会自动最小化到托盘菜单**。
