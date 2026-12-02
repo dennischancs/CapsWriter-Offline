@@ -34,7 +34,6 @@ def main(package):
         legacy_tools.mkdir(parents=True)
         (root / 'core' / '__init__.py').touch()
         (legacy_tools / '__init__.py').touch()
-        shutil.copyfile(source / 'core' / 'tools' / 'progress_log.py', legacy_tools / 'progress_log.py')
 
         config = helper_dir / 'config_form.exe'
         initial = json.loads(run([config, 'dump'], root))

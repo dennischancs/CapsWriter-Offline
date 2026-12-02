@@ -44,8 +44,6 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 
-from core.tools.progress_log import ProgressGate, apply_progress_line
-
 def install_root(file_path=None, frozen=None, executable=None) -> Path:
     """源码在脚本旁边。打包后可执行文件的目录才是配置、core 和服务端所在处。"""
     is_frozen = getattr(sys, 'frozen', False) if frozen is None else frozen
@@ -2231,6 +2229,7 @@ except ImportError:
 
 
 def run_gui(root=None, prepare=None, schedule_updates=None, model=None) -> int:
+    from core.tools.progress_log import ProgressGate, apply_progress_line
     """批量转录自己的窗口。不改 start_client 和 start_server。"""
     import tkinter as tk
     from tkinter import filedialog, ttk
