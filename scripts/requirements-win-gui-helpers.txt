@@ -8,6 +8,7 @@ openai
 pyclip
 pynput
 pypinyin
+pywin32
 rapidfuzz
 requests
 rich

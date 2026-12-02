@@ -221,7 +221,11 @@ void CapsWriterApp::ForwardHelperLog(HWND window, std::string line) {
 
 void CapsWriterApp::WarmUpDefaultModel() {
     auto command = BatchHelperCommand();
-    command.args.insert(command.args.end(), {L"--prepare", L"--model", default_model_id});
+    command.args.push_back(L"--prepare");
+    if (!default_model_id.empty())
+        command.args.insert(command.args.end(), {L"--model", default_model_id});
+    else
+        command.args.push_back(L"--no-start-server");
     const HWND window = msg_target_;
     prepare_proc_ = std::make_unique<ProcessManager>();
     if (!prepare_proc_->Start(command, [this, window](std::string line) {
@@ -247,6 +251,8 @@ void CapsWriterApp::StartBatch(const std::wstring& target,
     if (!model_id.empty()) {
         cfg.args.push_back(L"--model");
         cfg.args.push_back(model_id);
+    } else if (!default_model_id.empty()) {
+        cfg.args.insert(cfg.args.end(), {L"--model", default_model_id, L"--use-running-model"});
     }
     if (!recursive) cfg.args.push_back(L"--no-recursive");
     if (!split_long) cfg.args.push_back(L"--no-long-fallback");
