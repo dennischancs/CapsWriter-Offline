@@ -1,12 +1,7 @@
-// resource.rc — minimal resources for Win32++ CFrame.
+// resource.rc — CapsWriter application icon.
 
 #include <windows.h>
 #include <commctrl.h>
 #include "resource.h"
 
-// Window title string — required by SetTitle(LoadString(IDW_MAIN)).
-STRINGTABLE
-BEGIN
-    IDW_MAIN  "CapsWriter"
-    IDW_READY "Ready"
-END
+IDI_CAPSWITER_ICON ICON "..\\assets\\icon.ico"

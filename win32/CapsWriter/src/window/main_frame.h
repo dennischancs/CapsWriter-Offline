@@ -1,9 +1,10 @@
 #pragma once
 
-// MainFrame — top-level CFrame with native Win32++ controls.
-// Uses CTab (not CTabCtrl), CListView (not CListCtrl), CProgressBar (not CProgressCtrl).
+// MainFrame — top-level CWnd with native Win32++ common controls.
+// Uses CWnd (not CFrame) to avoid CFrame's hard dependency on .rc resources
+// (icon, menu, accelerator) that cause 0xC000041D on startup.
 
-#include "wxx_frame.h"
+#include "wxx_wincore.h"
 #include "wxx_stdcontrols.h"   // CButton, CEdit, CStatic
 #include "wxx_controls.h"      // CComboBox, CProgressBar
 #include "wxx_tab.h"           // CTab
@@ -12,21 +13,29 @@
 // Need Lamp enum and message constants from capswriter_app.h.
 #include "app/capswriter_app.h"
 
+// Icon resource ID — matches resource.rc.
+#include "resource.h"
+
 // ---------------------------------------------------------------------------
-// CMainFrame
+// CMainFrame — inherits CWnd, NOT CFrame.
 // ---------------------------------------------------------------------------
-class CMainFrame : public Win32xx::CFrame {
+class CMainFrame : public Win32xx::CWnd {
 public:
     CMainFrame();
     virtual ~CMainFrame() override = default;
 
-    // Win32++ overrides.
+    // Win32++ overrides — CWnd base.
     virtual int OnCreate(CREATESTRUCT& cs) override;
     virtual void OnClose() override;
+    virtual void OnDestroy() override;
     virtual BOOL OnCommand(WPARAM wparam, LPARAM lparam) override;
     virtual LRESULT OnSize(UINT msg, WPARAM wparam, LPARAM lparam) override;
     virtual LRESULT OnMessageReflect(UINT msg, WPARAM wparam, LPARAM lparam) override;
     virtual LRESULT WndProc(UINT msg, WPARAM wparam, LPARAM lparam) override;
+
+    // Window class registration + CREATESTRUCT customization.
+    virtual void PreRegisterClass(WNDCLASS& wc) override;
+    virtual void PreCreate(CREATESTRUCT& cs) override;
 
     // Lamp color set from UI thread.
     void SetLamp(Lamp color);
@@ -36,7 +45,6 @@ private:
     void CreateBatchPage();
     void CreateSettingsPage();
     void DoLayout();
-    void LayoutBatchPage();
 
     // Message handlers.
     LRESULT HandleTrayMessage(WPARAM wparam, LPARAM lparam);
@@ -52,6 +60,7 @@ private:
     // Lamp state.
     Lamp lamp_ = Lamp::Yellow;
     COLORREF lamp_color_ = RGB(230, 180, 20);
+    HBRUSH lamp_brush_ = nullptr;  // One brush per lamp color, reused.
 
     // ---- Native Win32++ controls (all owned by MainFrame) ----
     Win32xx::CTab          tab_;
@@ -76,8 +85,6 @@ private:
 
     // Row layout constants.
     static constexpr int kMargin = 10;
-    static constexpr int kRowH = 28;
-    static constexpr int kColGap = 8;
 
     // Command IDs for buttons.
     static constexpr int IDC_BROWSE        = 1001;

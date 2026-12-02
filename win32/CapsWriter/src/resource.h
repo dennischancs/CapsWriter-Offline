@@ -1,9 +1,8 @@
-// resource.h — IDs needed by Win32++ CFrame.
+// resource.h — application resource IDs.
 #pragma once
 
-// Win32++ default resource IDs (from third_party/Win32xx/include/default_resource.h).
-#define IDW_MAIN                    41
-#define IDW_READY                   45
+// Icon resource ID (used in PreRegisterClass + window class).
+#define IDI_CAPSWITER_ICON          1
 
 // App-specific command IDs — 120+ to avoid Win32++ conflicts.
 #define ID_CAPSWITER_OPEN_LOG       120

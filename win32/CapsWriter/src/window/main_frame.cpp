@@ -1,6 +1,6 @@
-// main_frame.cpp — native Win32++ main window with standard common controls.
-// CRITICAL: OnCreate must call CWnd::OnCreate, NOT CFrame::OnCreate — CFrame needs
-// .rc resources (icon, menu, accelerator) that we don't have. CWnd base is fine.
+﻿// main_frame.cpp — native Win32++ main window with standard common controls.
+// Uses CWnd (not CFrame) to avoid CFrame's hard dependency on .rc resources
+// that cause 0xC000041D on startup when resources are missing.
 
 #include "window/main_frame.h"
 #include "app/capswriter_app.h"
@@ -15,10 +15,11 @@
 // Constants.
 // ---------------------------------------------------------------------------
 
-static constexpr int ID_CAPSWITER_OPEN_LOG     = 1200;
-static constexpr int ID_CAPSWITER_SHOW_WINDOW  = 1201;
-static constexpr int ID_CAPSWITER_OPEN_HOTWORDS = 1202;
-static constexpr int ID_CAPSWITER_EXIT          = 1203;
+// Tray menu command IDs — no conflict with resource.h (which uses 120-122).
+static constexpr int TRY_OPEN_LOG     = 2000;
+static constexpr int TRY_SHOW_WINDOW  = 2001;
+static constexpr int TRY_OPEN_HOTWORDS = 2002;
+static constexpr int TRY_EXIT          = 2003;
 
 // ---------------------------------------------------------------------------
 // Helpers — Create child controls with Win32++ CreateEx.
@@ -35,12 +36,31 @@ static HWND MakeChild(Win32xx::CWnd& wnd, LPCTSTR cls, LPCTSTR text,
 // ---------------------------------------------------------------------------
 
 CMainFrame::CMainFrame() {
-    UseReBar(FALSE);
-    UseToolBar(FALSE);
-    UseMenuStatus(FALSE);
-    UseIndicatorStatus(FALSE);
-    UseStatusBar(FALSE);
-    UseThemes(TRUE);
+    // CWnd constructor — no CFrame setup needed.
+}
+
+// ---------------------------------------------------------------------------
+// PreRegisterClass — register window class with CapsWriter icon.
+// ---------------------------------------------------------------------------
+
+void CMainFrame::PreRegisterClass(WNDCLASS& wc) {
+    wc.lpszClassName = L"CapsWriterMainWnd";
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hInstance     = GetModuleHandleW(nullptr);
+    wc.hIcon         = LoadIconW(nullptr, IDI_APPLICATION);  // default; OnCreate sets real icon
+}
+
+// ---------------------------------------------------------------------------
+// PreCreate — set CREATESTRUCT (window style + size).
+// ---------------------------------------------------------------------------
+
+void CMainFrame::PreCreate(CREATESTRUCT& cs) {
+    cs.style = WS_OVERLAPPEDWINDOW;
+    cs.cx = 900;
+    cs.cy = 660;
+    cs.x  = CW_USEDEFAULT;
+    cs.y  = CW_USEDEFAULT;
 }
 
 // ---------------------------------------------------------------------------
@@ -48,11 +68,40 @@ CMainFrame::CMainFrame() {
 // ---------------------------------------------------------------------------
 
 int CMainFrame::OnCreate(CREATESTRUCT& cs) {
-    // IMPORTANT: call CWnd::OnCreate, NOT CFrame::OnCreate.
+    // Call CWnd::OnCreate — no CFrame::OnCreate!
     int rc = CWnd::OnCreate(cs);
     if (rc == -1) return -1;
 
     SetWindowText(L"CapsWriter");
+
+    // Load icon — simple approach
+    wchar_t exe_path[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    std::wstring icon_path = exe_path;
+    size_t slash = icon_path.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) icon_path.resize(slash);
+    icon_path += L"\\assets\\icon.ico";
+    
+    // MessageBox to show state
+    wchar_t msg[512];
+    DWORD fa = GetFileAttributesW(icon_path.c_str());
+    swprintf_s(msg, L"icon_path=%s\nexists=%d", icon_path.c_str(), fa != INVALID_FILE_ATTRIBUTES);
+    MessageBoxW(nullptr, msg, L"DEBUG", MB_OK);
+    
+    HICON hIcon = nullptr;
+    if (fa != INVALID_FILE_ATTRIBUTES) {
+        hIcon = static_cast<HICON>(LoadImageW(nullptr, icon_path.c_str(),
+            IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_LOADFROMFILE));
+    }
+    if (!hIcon) hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    
+    swprintf_s(msg, L"LoadImageW result=0x%X", (UINT_PTR)hIcon);
+    MessageBoxW(nullptr, msg, L"DEBUG", MB_OK);
+    
+    if (hIcon) {
+        SetClassLongPtr(GCLP_HICONSM, reinterpret_cast<LONG_PTR>(hIcon));
+        SetClassLongPtr(GCLP_HICON,   reinterpret_cast<LONG_PTR>(hIcon));
+    }
 
     CreateBatchPage();
     CreateSettingsPage();
@@ -68,6 +117,26 @@ int CMainFrame::OnCreate(CREATESTRUCT& cs) {
 
     DoLayout();
     return rc;
+}
+
+// ---------------------------------------------------------------------------
+// OnClose — close window, let OnDestroy post QuitMessage.
+// ---------------------------------------------------------------------------
+
+void CMainFrame::OnClose() {
+    if (auto* pApp = CapsWriterApp::GetInstance()) pApp->DetachTray();
+    CWnd::OnClose();
+}
+
+// ---------------------------------------------------------------------------
+// OnDestroy — post WM_QUIT so message loop exits.
+// ---------------------------------------------------------------------------
+
+void CMainFrame::OnDestroy() {
+    // Clean up lamp brushes.
+    if (lamp_brush_) { DeleteObject(lamp_brush_); lamp_brush_ = nullptr; }
+    CWnd::OnDestroy();
+    PostQuitMessage(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -248,11 +317,15 @@ void CMainFrame::DoLayout() {
 }
 
 // ---------------------------------------------------------------------------
-// Lamp color.
+// Lamp color — WM_CTLCOLORSTATIC handler returns brush matching lamp color.
 // ---------------------------------------------------------------------------
 
 void CMainFrame::SetLamp(Lamp color) {
-    lamp_ = color;
+    if (lamp_ != color) {
+        lamp_ = color;
+        // Free old brush so we create a new one for current color.
+        if (lamp_brush_) { DeleteObject(lamp_brush_); lamp_brush_ = nullptr; }
+    }
     ::InvalidateRect(lamp_static_.GetHwnd(), nullptr, TRUE);
 }
 
@@ -313,6 +386,18 @@ BOOL CMainFrame::OnCommand(WPARAM wparam, LPARAM lparam) {
         if (auto* pApp = CapsWriterApp::GetInstance()) pApp->StopBatch();
         UpdateButtonStates(false);
         return TRUE;
+    case TRY_SHOW_WINDOW:
+        ShowWindow(SW_SHOW); SetForegroundWindow();
+        return TRUE;
+    case TRY_EXIT:
+        Close();
+        return TRUE;
+    case TRY_OPEN_LOG:
+        if (auto* pApp = CapsWriterApp::GetInstance()) pApp->OpenLogDir();
+        return TRUE;
+    case TRY_OPEN_HOTWORDS:
+        if (auto* pApp = CapsWriterApp::GetInstance()) pApp->OpenHotwordsFile();
+        return TRUE;
     }
     return CWnd::OnCommand(wparam, lparam);
 }
@@ -325,7 +410,7 @@ LRESULT CMainFrame::OnMessageReflect(UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == WM_CTLCOLORSTATIC &&
         reinterpret_cast<HWND>(lparam) == lamp_static_.GetHwnd()) {
         HDC hdc = reinterpret_cast<HDC>(wparam);
-        COLORREF color = RGB(200, 200, 200);
+        COLORREF color = RGB(230, 180, 20);  // default yellow
         switch (lamp_) {
         case Lamp::Red:    color = RGB(220, 60, 60); break;
         case Lamp::Yellow: color = RGB(230, 180, 20); break;
@@ -333,8 +418,9 @@ LRESULT CMainFrame::OnMessageReflect(UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         SetTextColor(hdc, color);
         SetBkMode(hdc, TRANSPARENT);
-        static HBRUSH brush = CreateSolidBrush(color);
-        return reinterpret_cast<LRESULT>(brush);
+        // Create brush lazily — matches current lamp color.
+        if (!lamp_brush_) lamp_brush_ = CreateSolidBrush(color);
+        return reinterpret_cast<LRESULT>(lamp_brush_);
     }
     return CWnd::OnMessageReflect(msg, wparam, lparam);
 }
@@ -355,7 +441,7 @@ LRESULT CMainFrame::WndProc(UINT msg, WPARAM wparam, LPARAM lparam) {
             HandleAppMessage(msg, wparam, lparam);
             return 0;
         }
-        return CFrame::WndProc(msg, wparam, lparam);
+        return CWnd::WndProc(msg, wparam, lparam);
     } catch (...) {}
     return 0;
 }
@@ -379,17 +465,17 @@ void CMainFrame::ShowTrayMenu() {
     POINT pt; GetCursorPos(&pt);
     Win32xx::CMenu menu;
     menu.CreatePopupMenu();
-    menu.AppendMenu(MF_STRING, ID_CAPSWITER_SHOW_WINDOW, L"显示主窗口");
+    menu.AppendMenu(MF_STRING, TRY_SHOW_WINDOW, L"显示主窗口");
     menu.AppendMenu(MF_SEPARATOR);
-    menu.AppendMenu(MF_STRING, ID_CAPSWITER_OPEN_LOG, L"打开日志目录");
-    menu.AppendMenu(MF_STRING, ID_CAPSWITER_OPEN_HOTWORDS, L"打开热词文件");
+    menu.AppendMenu(MF_STRING, TRY_OPEN_LOG, L"打开日志目录");
+    menu.AppendMenu(MF_STRING, TRY_OPEN_HOTWORDS, L"打开热词文件");
     menu.AppendMenu(MF_SEPARATOR);
-    menu.AppendMenu(MF_STRING, ID_CAPSWITER_EXIT, L"退出");
+    menu.AppendMenu(MF_STRING, TRY_EXIT, L"退出");
 
     SetForegroundWindow();
     int cmd = menu.TrackPopupMenu(TPM_RETURNCMD | TPM_LEFTALIGN, pt.x, pt.y, GetHwnd());
-    if (cmd == ID_CAPSWITER_SHOW_WINDOW) { ShowWindow(SW_SHOW); SetForegroundWindow(); }
-    else if (cmd == ID_CAPSWITER_EXIT) { SendMessage(WM_CLOSE); }
+    if (cmd == TRY_SHOW_WINDOW) { ShowWindow(SW_SHOW); SetForegroundWindow(); }
+    else if (cmd == TRY_EXIT) { Close(); }
 }
 
 // ---------------------------------------------------------------------------
@@ -475,13 +561,4 @@ void CMainFrame::RefreshModelComboBox() {
 void CMainFrame::UpdateButtonStates(bool running) {
     start_btn_.EnableWindow(!running);
     stop_btn_.EnableWindow(running);
-}
-
-// ---------------------------------------------------------------------------
-// OnClose.
-// ---------------------------------------------------------------------------
-
-void CMainFrame::OnClose() {
-    if (auto* pApp = CapsWriterApp::GetInstance()) pApp->DetachTray();
-    CWnd::OnClose();
 }

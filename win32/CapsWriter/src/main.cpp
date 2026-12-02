@@ -1,4 +1,4 @@
-// main.cpp — entry point for CapsWriter Win32++ GUI.
+﻿// main.cpp — entry point for CapsWriter Win32++ GUI.
 // CRITICAL: wxx_setup.h MUST be included first — it defines macros, CObject, windows.h
 // that Win32++ classes depend on. Omitting it causes runtime crashes.
 #include "wxx_setup.h"
@@ -22,6 +22,9 @@ public:
             ICC_TAB_CLASSES | ICC_PROGRESS_CLASS | ICC_LISTVIEW_CLASSES |
             ICC_STANDARD_CLASSES | ICC_BAR_CLASSES };
         InitCommonControlsEx(&icc);
+
+        // Set singleton so MainFrame can access it via GetInstance().
+        CapsWriterApp::SetInstance(&app);
 
         // Resolve backend paths + refresh models.
         app.ResolveToolPaths();
