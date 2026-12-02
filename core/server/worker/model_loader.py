@@ -6,6 +6,7 @@
 """
 
 import time
+import sys
 from core.server.state import console
 from config_server import (
     ServerConfig as Config, 
@@ -38,6 +39,10 @@ class ModelLoader:
         3. 自适应挂载缺失能力的插件 (Punc, Aligner)
         """
         model_type = Config.model_type.lower()
+        if sys.platform == 'win32':
+            from ..engines.windows_models import configured_model
+
+            model_type, _ = configured_model(Config)
         # 1. 延迟导入通用库
         with console.status("载入模块中...", spinner="bouncingBall", spinner_style="yellow"):
             # Paraformer 才需要 sherpa。MLX 主路径不在这里导入它，也不去找 llama.dll。

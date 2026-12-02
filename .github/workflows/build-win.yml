@@ -32,16 +32,17 @@ jobs:
       - name: Build supplementary GUI package
         shell: pwsh
         run: |
-          ./scripts/build-win-gui-helpers.ps1 -OutputDir build/gui-package
+          ./scripts/build-win-gui-helpers.ps1 -OutputDir build/gui-helpers
+          python scripts/package-win-gui.py --gui build/gui/Release/capswriter.exe --helpers build/gui-helpers --output build/CapsWriter-Windows-GUI-x64.zip
+          Expand-Archive -LiteralPath build/CapsWriter-Windows-GUI-x64.zip -DestinationPath build/gui-package
           python scripts/smoke-win-gui-helpers.py build/gui-package
-          Copy-Item build/gui/Release/capswriter.exe build/gui-package/CapsWriter.exe
-          Copy-Item docs/windows-gui-install.md build/gui-package/README.md
-      - name: Upload verified GUI and helpers
+      - name: Upload verified GUI update ZIP
         uses: actions/upload-artifact@v4
         with:
           name: CapsWriter-Windows-GUI-x64
           if-no-files-found: error
-          path: build/gui-package/
+          compression-level: 0
+          path: build/CapsWriter-Windows-GUI-x64.zip
 
   verify-portable:
     name: Batch backend on macOS

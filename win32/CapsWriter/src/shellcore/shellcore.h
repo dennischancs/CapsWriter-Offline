@@ -47,11 +47,11 @@ std::string iso8601_now();
 std::optional<std::string> read_file_text(std::wstring_view path);
 bool write_file_text(std::wstring_view path, std::string_view content);
 
-// Windows model discovery checks all required model files under the standard models/ layout.
+// Windows model discovery checks all required files in the configured model layout.
 struct ModelEntry { std::wstring id; std::wstring label; };
 std::vector<ModelEntry> installed_model_choices(std::wstring_view root);
 
-// Keep the configured engine if its files are present. Fall back to the first installed engine.
+// Resolve the model request for a new server. Qwen auto is resolved by the server.
 std::wstring resolve_default_model(std::wstring_view root,
                                   const std::vector<ModelEntry>& installed);
 

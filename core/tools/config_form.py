@@ -72,6 +72,7 @@ SERVER_SECTION = {
     'model_type': '模型',
     'model_backend': '模型',
     'qwen_mlx_variant': '模型',
+    'qwen_gguf_variant': '模型',
     'mlx_auto_download': '模型',
     'format_num': '模型',
     'format_spell': '模型',
@@ -251,7 +252,11 @@ def server_summary(fields, root, version, memory=None):
     values = _index(fields)
     engine = values['ServerConfig.model_type']['text']
     variant = values.get('ServerConfig.qwen_mlx_variant', {}).get('text', 'auto')
-    shown_engine, shown_variant = shown_server_model(engine, variant, memory, root)
+    if sys.platform == 'win32':
+        shown_engine = engine
+        shown_variant = values.get('ServerConfig.qwen_gguf_variant', {}).get('text', 'auto') if engine == 'qwen_asr' else '—'
+    else:
+        shown_engine, shown_variant = shown_server_model(engine, variant, memory, root)
     return [
         '版本：%s' % version,
         '项目地址：%s' % PROJECT_URL,
@@ -354,6 +359,20 @@ def classify(node):
 def apply_one(text, field_id, value):
     tree = ast.parse(text)
     node = _find_node(tree, field_id)
+    if field_id == 'ServerConfig.qwen_gguf_variant':
+        if value not in ('auto', 'legacy', '1.7b-6bit', '0.6b-mxfp4'):
+            raise ConfigError('未知的 Windows Qwen3-ASR 规格：%s' % value)
+        if node is None:
+            for cls in tree.body:
+                if isinstance(cls, ast.ClassDef) and cls.name == 'ServerConfig':
+                    anchor = cls.body[-1]
+                    lines = text.splitlines(keepends=True)
+                    indent = lines[anchor.lineno - 1][:anchor.col_offset]
+                    if not indent.isspace():
+                        break
+                    offset = sum(map(len, lines[:anchor.end_lineno]))
+                    newline = '' if text[:offset].endswith('\n') else '\n'
+                    return text[:offset] + f'{newline}{indent}qwen_gguf_variant = {value!r}\n' + text[offset:]
     if node is None:
         raise ConfigError('没有这项：%s' % field_id)
     kind = classify(node)
@@ -718,6 +737,7 @@ _STATIC_HELP = {
     ('ServerConfig', 'model_type'): '用哪个语音模型。可以是 sensevoice、fun_asr_nano、qwen_asr、paraformer。',
     ('ServerConfig', 'model_backend'): 'auto 在 Mac 上走 MLX。onnx 强制现有引擎。mlx 强制 MLX，Paraformer 除外。',
     ('ServerConfig', 'qwen_mlx_variant'): 'auto 按内存依次选用本机已有的权重。16GB 及以上先 1.7B 的 8bit、6bit、4bit、mxfp4，再 0.6B 同样四档。不到 16GB 时先 0.6B 再 1.7B。写明 0.6b、1.7b 或带量化的名字时不往下找。',
+    ('ServerConfig', 'qwen_gguf_variant'): 'Windows 专用。auto 优先 1.7B 6bit，然后尝试旧 1.7B、0.6B MXFP4。也可固定某个已安装的规格。',
     ('ServerConfig', 'mlx_auto_download'): '缺模型目录时是否下载。默认只报缺哪个目录，不下载。',
     ('ServerConfig', 'format_num'): '输出时是否把中文数字转成阿拉伯数字。',
     ('ServerConfig', 'format_spell'): '输出时是否调整中文和英文之间的空格。',

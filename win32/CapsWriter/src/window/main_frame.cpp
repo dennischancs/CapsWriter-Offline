@@ -875,7 +875,7 @@ void CMainFrame::PollConfigOperation() {
     }
 
     const bool model_changed = config_fields_ && (config_fields_->model != result.fields->model ||
-        config_fields_->qwen_variant != result.fields->qwen_variant);
+        config_fields_->qwen_gguf_variant != result.fields->qwen_gguf_variant);
     config_fields_ = std::move(result.fields);
     settings_edit_addr_.SetWindowText(config_fields_->address.c_str());
     settings_edit_port_.SetWindowText(config_fields_->port.c_str());
@@ -950,8 +950,8 @@ void CMainFrame::SaveSettings() {
         const auto& selected = settings_model_ids_[index];
         const auto separator = selected.find(L':');
         edited.model = selected.substr(0, separator);
-        if (separator != std::wstring::npos && !edited.qwen_variant.empty())
-            edited.qwen_variant = selected.substr(separator + 1);
+        if (separator != std::wstring::npos)
+            edited.qwen_gguf_variant = selected.substr(separator + 1);
     }
     BeginConfigOperation(std::move(edited));
 }
@@ -966,12 +966,13 @@ void CMainFrame::SyncSettingsModels() {
     if (!config_fields_) return;
 
     auto display = config_fields_->model;
-    if (display == L"qwen_asr" && !config_fields_->qwen_variant.empty())
-        display += L" / " + config_fields_->qwen_variant;
+    const auto& variant = config_fields_->qwen_gguf_variant;
+    if (display == L"qwen_asr")
+        display = variant == L"auto" ? L"Qwen3-ASR（自动选规格）" : L"Qwen3-ASR / " + variant;
     if (auto* app = CapsWriterApp::GetInstance()) {
         for (const auto& [id, label] : app->current_models) {
             if (id == config_fields_->model || (config_fields_->model == L"qwen_asr"
-                && id == L"qwen_asr:" + config_fields_->qwen_variant)) {
+                && id == L"qwen_asr:" + variant)) {
                 display = label;
                 break;
             }
@@ -981,11 +982,19 @@ void CMainFrame::SyncSettingsModels() {
     settings_model_ids_.emplace_back();
     int index = 0;
     if (auto* app = CapsWriterApp::GetInstance()) {
-        for (const auto& [id, label] : app->current_models) {
-            int inserted = settings_cb_model_.AddString(label.c_str());
-            if (inserted == CB_ERR || inserted == CB_ERRSPACE) continue;
+        const auto add_model = [&](const std::wstring& id, const std::wstring& label) {
+            const int inserted = settings_cb_model_.AddString(label.c_str());
+            if (inserted == CB_ERR || inserted == CB_ERRSPACE) return;
             settings_model_ids_.push_back(id);
             if (id == selected) index = inserted;
+        };
+        bool added_qwen_auto = false;
+        for (const auto& [id, label] : app->current_models) {
+            if (!added_qwen_auto && id.starts_with(L"qwen_asr:")) {
+                add_model(L"qwen_asr:auto", L"Qwen3-ASR（自动选规格）");
+                added_qwen_auto = true;
+            }
+            add_model(id, label);
         }
     }
     settings_cb_model_.SetCurSel(index);

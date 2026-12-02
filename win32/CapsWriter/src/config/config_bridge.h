@@ -8,7 +8,7 @@ struct ConfigFields {
     std::wstring port;
     std::wstring threshold;
     std::wstring model;
-    std::wstring qwen_variant;
+    std::wstring qwen_gguf_variant;
 };
 
 struct ConfigResult {

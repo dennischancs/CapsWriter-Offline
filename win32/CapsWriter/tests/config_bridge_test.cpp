@@ -15,7 +15,7 @@ constexpr std::string_view kDump = R"({
     ]}]},
     "server":{"sections":[{"fields":[
         {"id":"ServerConfig.model_type","text":"qwen_asr"},
-        {"id":"ServerConfig.qwen_mlx_variant","text":"auto"}
+        {"id":"ServerConfig.qwen_mlx_variant","text":"1.7b-8bit"}
     ]}]}
 })";
 
@@ -28,6 +28,12 @@ int ApplyFixture() {
         input.find("ServerConfig.model_type") != std::string::npos &&
         input.find("sensevoice") != std::string::npos &&
         input.find("ClientConfig.port") == std::string::npos) {
+        std::cout << R"({"ok":true})";
+        return 0;
+    }
+    if (input.find("ServerConfig.qwen_gguf_variant") != std::string::npos &&
+        input.find("0.6b-mxfp4") != std::string::npos &&
+        input.find("ServerConfig.qwen_mlx_variant") == std::string::npos) {
         std::cout << R"({"ok":true})";
         return 0;
     }
@@ -50,7 +56,7 @@ int wmain(int argc, wchar_t** argv) {
     const auto initial = bridge.DumpConfig();
     if (!initial.fields || initial.fields->address != L"测试.example" || initial.fields->port != L"6016"
         || initial.fields->threshold != L"0.3" || initial.fields->model != L"qwen_asr"
-        || initial.fields->qwen_variant != L"auto") return 2;
+        || initial.fields->qwen_gguf_variant != L"auto") return 2;
 
     auto edited = *initial.fields;
     edited.address = L"更新.example";
@@ -65,4 +71,9 @@ int wmain(int argc, wchar_t** argv) {
     // Activate the JSON parser again after multiple worker apartment teardowns.
     const auto reread = bridge.DumpConfig();
     if (!reread.fields || reread.fields->address != initial.fields->address) return 5;
+
+    edited = *reread.fields;
+    edited.qwen_gguf_variant = L"0.6b-mxfp4";
+    const auto quantized = bridge.ApplyConfig(*reread.fields, edited);
+    if (!quantized.fields || quantized.fields->qwen_gguf_variant != edited.qwen_gguf_variant) return 6;
 }

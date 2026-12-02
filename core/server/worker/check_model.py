@@ -11,7 +11,7 @@ from pathlib import Path
 import psutil
 
 from config_server import ServerConfig as Config
-from config_server import ModelPaths, ModelDownloadLinks
+from config_server import ModelPaths, ModelDownloadLinks, Qwen3ASRGGUFArgs
 from core.server.state import console
 from . import logger
 
@@ -36,7 +36,7 @@ def mlx_required_dirs(model_type, platform, model_backend, preference='auto', to
     return None
 
 
-def check_model() -> None:
+def check_model() -> str:
     """
     根据配置的模型类型检查所需的模型文件是否存在
     
@@ -46,6 +46,10 @@ def check_model() -> None:
         SystemExit: 当模型类型不支持或模型文件缺失时退出
     """
     model_type = Config.model_type.lower()
+    if sys.platform == 'win32':
+        from core.server.engines.windows_models import configured_model, flat_model_files, qwen_model_files
+
+        model_type, qwen_preference = configured_model(Config)
     logger.debug(f"检查模型文件, 类型: {model_type}")
 
     mlx_dirs = mlx_required_dirs(
@@ -69,7 +73,7 @@ def check_model() -> None:
             sys.exit(1)
         logger.info(f"模型文件检查通过 ({model_type}, mlx)")
         console.print(f'[green4]模型文件检查通过 ({model_type}, mlx)', end='\n\n')
-        return
+        return model_type
 
     # 根据模型类型确定需要检查的文件
     if model_type == 'fun_asr_nano':
@@ -116,10 +120,31 @@ def check_model() -> None:
         input('按回车退出')
         sys.exit(1)
 
+    model_id = model_type
+    if sys.platform == 'win32':
+        if model_type == 'qwen_asr':
+            try:
+                variant, required_files = qwen_model_files(
+                    Path.cwd(), ModelPaths, Qwen3ASRGGUFArgs, qwen_preference,
+                )
+            except ValueError as error:
+                logger.error(str(error))
+                sys.exit(1)
+            model_dir = required_files[0].parent
+            model_id = f'qwen_asr:{variant}'
+            logger.info(f'检查 Windows Qwen3-ASR 规格: {variant}')
+        elif model_type in ('sensevoice', 'fun_asr_nano'):
+            required_files = flat_model_files(model_type, required_files, model_dir, ModelPaths)
+            model_dir = required_files[0].parent
+
     # 检查所有必需的文件
     missing_files = []
     for file_path in required_files:
-        if not file_path.exists():
+        try:
+            ready = file_path.is_file() and file_path.stat().st_size > 0
+        except OSError:
+            ready = False
+        if not ready:
             missing_files.append(file_path)
             logger.warning(f"模型文件缺失: [bold yellow]{file_path}[/bold yellow]")
 
@@ -151,3 +176,4 @@ def check_model() -> None:
     # 所有必需文件检查通过
     logger.info(f"模型文件检查通过 ({model_type})")
     console.print(f'[green4]模型文件检查通过 ({model_type})', end='\n\n')
+    return model_id

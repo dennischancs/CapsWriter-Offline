@@ -9,6 +9,7 @@ import sys
 import os
 import queue
 from multiprocessing import Process, Manager
+from pathlib import Path
 from typing import TYPE_CHECKING
 from ..state import console
 from . import start_worker
@@ -41,7 +42,7 @@ class ProcessManager:
         self.is_alive = True
 
         # 1. 前置检查
-        check_model()
+        model_id = check_model()
 
         # 2. 初始化共享资源
         # 使用 Manager 管理共享列表，用于追踪活动连接
@@ -71,7 +72,13 @@ class ProcessManager:
         logger.info(f"识别子进程已拉起 (PID: {self._process.pid})")
 
         # 4. 等待模型加载完成 (轮询方式)
-        self._wait_for_models()
+        if self._wait_for_models() and sys.platform == 'win32':
+            try:
+                path = Path('logs/loaded_model.txt')
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(model_id + '\n', encoding='utf-8')
+            except OSError as exc:
+                logger.warning(f'无法记录已加载的模型: {exc}')
         
         return self._process
 
@@ -89,13 +96,14 @@ class ProcessManager:
             except (queue.Empty, OSError):
                 if self._process and not self._process.is_alive():
                     self._handle_unexpected_exit()
-                    return
+                    return False
                 continue
             
-        if not self.is_alive: return
+        if not self.is_alive: return False
         logger.info("模型加载完成，ASR 服务就绪")
         console.rule('[green3]开始服务')
         console.line()
+        return True
 
     def _handle_unexpected_exit(self):
         """处理子进程加载模型时的意外退出"""

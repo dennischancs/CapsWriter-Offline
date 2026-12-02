@@ -164,9 +164,9 @@ ConfigResult ConfigBridge::DumpConfig() const {
         auto port = FindField(client, L"ClientConfig.port");
         auto threshold = FindField(client, L"ClientConfig.threshold");
         auto model = FindField(server, L"ServerConfig.model_type");
-        auto variant = FindField(server, L"ServerConfig.qwen_mlx_variant");
+        auto variant = FindField(server, L"ServerConfig.qwen_gguf_variant");
         if (address && port && threshold && model)
-            return {ConfigFields{*address, *port, *threshold, *model, variant.value_or(L"")}, {}};
+            return {ConfigFields{*address, *port, *threshold, *model, variant.value_or(L"auto")}, {}};
     } catch (const winrt::hresult_error&) {}
     return {std::nullopt, L"未能读取客户端或服务端配置。"};
 }
@@ -179,7 +179,7 @@ ConfigResult ConfigBridge::ApplyConfig(const ConfigFields& original, const Confi
         AddUpdate(updates, L"ClientConfig.port", original.port, edited.port);
         AddUpdate(updates, L"ClientConfig.threshold", original.threshold, edited.threshold);
         AddUpdate(updates, L"ServerConfig.model_type", original.model, edited.model);
-        AddUpdate(updates, L"ServerConfig.qwen_mlx_variant", original.qwen_variant, edited.qwen_variant);
+        AddUpdate(updates, L"ServerConfig.qwen_gguf_variant", original.qwen_gguf_variant, edited.qwen_gguf_variant);
         if (updates.Size() == 0) return {original, {}};
 
         JsonObject payload;

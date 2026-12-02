@@ -21,6 +21,9 @@ class ServerConfig:
     # auto：按内存依次选用本机已有权重。16GB 及以上先 1.7B 的 8bit、6bit、4bit、mxfp4，再 0.6B 同样四档。
     # 不到 16GB 时先 0.6B 再 1.7B。写明 0.6b、1.7b，或 1.7b-4bit、1.7b-6bit、1.7b-mxfp4 时不往下找。
     qwen_mlx_variant = 'auto'
+    # Windows GGUF: auto 优先 1.7b-6bit，然后旧 1.7B，再 0.6b-mxfp4。
+    # 可固定为 '1.7b-6bit'、'legacy' 或 '0.6b-mxfp4'。
+    qwen_gguf_variant = 'auto'
     mlx_auto_download = False   # 缺目录时报目录名。需要时再打开下载
 
     format_num = True       # 输出时是否将中文数字转为阿拉伯数字

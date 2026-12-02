@@ -1,5 +1,6 @@
 # coding: utf-8
 import sys
+from pathlib import Path
 from typing import Any, Dict, Type, Optional
 from .base import BaseASREngine, BasePuncEngine, BaseAlignEngine
 from config_server import (
@@ -94,6 +95,27 @@ class EngineFactory:
         EngineClass, ConfigClass, ArgsObj = loader()
         
         config_data = {k: v for k, v in ArgsObj.__dict__.items() if not k.startswith('_')}
+        if sys.platform == 'win32':
+            from .windows_models import configured_model, flat_model_files, qwen_model_files
+
+            if model_type == 'qwen_asr':
+                variant, files = qwen_model_files(
+                    Path.cwd(), ModelPaths, ArgsObj, configured_model(Config)[1],
+                )
+                frontend, backend, decoder = files
+                config_data.update(model_dir=str(frontend.parent), encoder_frontend_fn=str(frontend),
+                                   encoder_backend_fn=str(backend), llm_fn=str(decoder))
+                from . import logger
+                logger.info(f'Windows Qwen3-ASR 加载规格: {variant} ({decoder})')
+            elif model_type in ('sensevoice', 'fun_asr_nano'):
+                if model_type == 'sensevoice':
+                    keys = ('encoder_path', 'decoder_path', 'tokenizer_path')
+                    directory = ModelPaths.sensevoice_dir
+                else:
+                    keys = ('encoder_onnx_path', 'ctc_onnx_path', 'decoder_gguf_path', 'tokens_path')
+                    directory = ModelPaths.fun_asr_nano_gguf_dir
+                files = tuple(Path(config_data[key]) for key in keys)
+                config_data.update(zip(keys, map(str, flat_model_files(model_type, files, directory, ModelPaths))))
         config = ConfigClass(**config_data)
         
         return EngineClass(config)

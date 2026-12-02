@@ -63,6 +63,50 @@ class ModelSwitchTest(unittest.TestCase):
                 batch.restart_server_for_model(start=False)
             restart.assert_not_called()
 
+    def test_updated_windows_switch_uses_record_of_actual_model(self):
+        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(temp)
+            config = root / 'config_server.py'
+            original = "model_type = 'qwen_asr'\nqwen_gguf_variant = '1.7b-6bit'\n"
+            config.write_text(original, encoding='utf-8')
+            marker = root / 'core/server/engines/windows_models.py'
+            marker.parent.mkdir(parents=True)
+            marker.touch()
+
+            for requested, running, should_restart in (
+                ('qwen_asr:1.7b-6bit', None, True),
+                ('qwen_asr:1.7b-6bit', 'qwen_asr:1.7b-6bit', False),
+                ('qwen_asr:1.7b-6bit', 'qwen_asr:0.6b-mxfp4', True),
+                ('qwen_asr', 'qwen_asr:0.6b-mxfp4', True),
+                ('qwen_asr:auto', 'qwen_asr:0.6b-mxfp4', False),
+            ):
+                with self.subTest(requested=requested, running=running):
+                    restart = Mock()
+                    batch.apply_windows_model_choice(
+                        requested, config, restart=restart, loaded_model=running, persist=False,
+                    )
+                    self.assertEqual(restart.call_count, int(should_restart))
+                    self.assertEqual(config.read_text(encoding='utf-8'), original)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'requires Windows model stamping')
+    def test_windows_helper_preserves_actual_variant_written_by_updated_server(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            marker = root / 'core/server/engines/windows_models.py'
+            marker.parent.mkdir(parents=True)
+            marker.touch()
+            recorded = batch.loaded_model_path(root)
+            recorded.parent.mkdir()
+            actual = 'qwen_asr:0.6b-mxfp4\n'
+            recorded.write_text(actual, encoding='utf-8')
+            config = "model_type = 'sensevoice'\n"
+            self.assertFalse(batch.record_loaded_model(object(), config, recorded))
+            self.assertEqual(recorded.read_text(encoding='utf-8'), actual)
+
+            marker.unlink()
+            self.assertTrue(batch.record_loaded_model(object(), "model_type = 'qwen_asr'\n", recorded))
+            self.assertEqual(recorded.read_text(encoding='utf-8'), 'qwen_asr:legacy\n')
+
 
 @unittest.skipUnless(sys.platform == 'win32', 'requires Windows listener discovery')
 class WindowsModelSwitchTest(unittest.TestCase):
@@ -396,8 +440,8 @@ class WindowsModelSwitchTest(unittest.TestCase):
             server_processes = []
             launch_server = batch.launch_server
 
-            def capture_server(command, log_handle, port):
-                process = launch_server(command, log_handle, port)
+            def capture_server(command, log_handle, port, model_override=None):
+                process = launch_server(command, log_handle, port, model_override)
                 handle = win32api.OpenProcess(win32con.SYNCHRONIZE | win32con.PROCESS_QUERY_LIMITED_INFORMATION,
                                               False, process.pid)
                 server_processes.append(handle)

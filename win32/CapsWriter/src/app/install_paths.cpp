@@ -27,6 +27,7 @@ InstallCheck CheckInstallation(const fs::path& requested, const fs::path& gui_di
         (python.empty() || !FileExists(root / L"start_server.py"))) {
         result.missing.emplace_back(L"start_server.exe（或 start_server.py 和 Python）");
     }
+    result.backend_ready = result.missing.empty();
 
     const auto find_helper = [&](const wchar_t* file, const wchar_t* script,
                                  const wchar_t* label, std::wstring& executable, bool& source) {

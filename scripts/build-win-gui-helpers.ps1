@@ -38,6 +38,16 @@ try {
     )
     & $Python @common @batchOptions batch_transcribe.py
     & $Python @common --name config_form --add-data "${variant}:server/engines/mlx" core/tools/config_form.py
+    # The supported Windows service reads these Python sources outside its frozen executable.
+    foreach ($relative in @(
+        'core/server/engines/windows_models.py', 'core/server/engines/factory.py',
+        'core/server/worker/check_model.py', 'core/server/worker/model_loader.py',
+        'core/server/worker/process_manager.py'
+    )) {
+        $destination = Join-Path $output $relative
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $root $relative) -Destination $destination -Force
+    }
 } finally {
     $env:PATH = $oldPath
     Pop-Location

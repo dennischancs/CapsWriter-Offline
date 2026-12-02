@@ -16,6 +16,7 @@ struct ToolPaths {
 struct InstallCheck {
     ToolPaths tools;
     std::vector<std::wstring> missing;
+    bool backend_ready = false;
     bool ready() const { return missing.empty(); }
 };
 

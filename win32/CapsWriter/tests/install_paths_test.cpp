@@ -32,7 +32,15 @@ int main() {
         const auto separate = base / L"已有 安装";
         put(gui / L"batch_transcribe.exe");
         put(gui / L"config_form.exe");
-        Require(!CheckInstallation(gui, gui, {}).ready(), "GUI without a backend was accepted");
+        const auto gui_only = CheckInstallation(gui, gui, {});
+        Require(!gui_only.ready() && !gui_only.backend_ready, "GUI without a backend was accepted");
+        const auto incomplete_update = base / L"缺配置助手";
+        backend(incomplete_update, L"start_server.exe", put);
+        put(incomplete_update / L"batch_transcribe.exe");
+        const auto missing_helper = CheckInstallation(incomplete_update, incomplete_update, {});
+        Require(missing_helper.backend_ready && !missing_helper.ready() && missing_helper.missing.size() == 1 &&
+                missing_helper.missing.front().starts_with(L"config_form.exe"),
+                "the missing configuration helper should be distinguished from a missing backend");
         backend(separate, L"start_server.exe", put);
         put(separate / L"batch_transcribe.exe");
         put(separate / L"config_form.exe");

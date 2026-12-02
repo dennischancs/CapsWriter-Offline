@@ -1,8 +1,8 @@
-# CapsWriter Windows 原生 GUI 开发计划（已完成 ✅）
+# CapsWriter Windows 原生 GUI 开发计划
 
 > **更新日期**：2026-12-02
 > **当前架构**：Win32++ 框架 + Windows 标准 Common Controls（零自绘）
-> **构建状态**：✅ Release 构建成功，端到端测试通过
+> **验收状态**：旧版结果保留在阶段 3、4。本次发布按第九节重新验收。
 
 ---
 
@@ -137,13 +137,13 @@ NSStatusItem (squareLength, 模板图像 "Cw")
 | `AppDelegate` | `CCapsWriterWinApp::InitInstance()` | 创建 CMainFrame + 启动循环 |
 | `BatchModel` (Observable) | `CapsWriterApp` | 进程管理、端口探测、状态机 |
 | `BatchWindowView` (SwiftUI) | `CMainFrame` 里的 Batch 页 | **全部 Win32++ 原生控件**（CEdit/CButton/CComboBox/CProgressBar/CListView） |
-| `SettingsPage` (SwiftUI) | `CMainFrame` 里的 Settings 页 | **Win32++ 原生控件**（CListView 占位，待完善） |
+| `SettingsPage` (SwiftUI) | `CMainFrame` 里的 Settings 页 | Win32++ 原生表单，配置通过 ConfigBridge 读写 |
 | `ConfigStore` | `ConfigBridge` | CreateProcessW 调 config_form dump/apply |
 | `DictationController` | **不动** | Python 端已有 |
 | `CapsWriterCore/ShellCore` | `shellcore/*` | 22 个纯函数 |
 | `TerminalLogView` | `CListView (report view)` | 原生 ListView 控件，WM_APP_LOG 驱动 |
-| `AppDelegate 托盘` | `TrayController` | Shell_NotifyIconW + TrackPopupMenuW |
-| `NSWindow 关闭逻辑` | `CMainFrame::OnClose()` | 三按钮 MessageBoxW（简化版） |
+| `AppDelegate 托盘` | `TrayController` | Shell_NotifyIconW + TrackPopupMenuEx |
+| `NSWindow 关闭逻辑` | `CMainFrame::OnClose()` | 原生 Task Dialog，支持托盘、退出、取消及记住选择 |
 
 ---
 
@@ -296,7 +296,7 @@ python -m core.tools.config_form apply < JSONstdin
 | 7 | `installedModelChoices` | `installed_model_choices()` | ✅ 跨布局兼容 |
 | 8 | `readModelChoice` | `read_model_choice()` | ✅ |
 | 9 | `writeModelChoice` | `write_model_choice()` | ✅ |
-| 10 | `resolveClose` | — (CMainFrame::OnClose 简化实现) | ✅ |
+| 10 | `resolveClose` | `CMainFrame::OnClose()`，设置可改回每次询问 | 已实现 |
 | 11 | `stampLine` | `stamp_line_now()` | ✅ |
 | 12 | `logLineVisible` | `log_line_visible()` | ✅ |
 | 13 | `stripTrailingPunctuation` | `strip_trailing_punctuation()` | ✅ |
@@ -312,24 +312,18 @@ python -m core.tools.config_form apply < JSONstdin
 
 ### 5.3 模型扫描（Windows 原生，无 MLX）
 
-Windows 不使用 macOS 的 MLX 引擎。C++ 版按 **GGUF 布局模糊匹配**：
-- 扫描 `models/`（含嵌套一层，如 `models/Qwen3-ASR/Qwen3-ASR-1.7B/`）
-- 子串匹配目录名 → 自动识别 SenseVoice-Small、Fun-ASR-Nano、Qwen3-ASR（1.7B/0.6B）、Paraformer
-- 检查任意 `.onnx` / `.safetensors` / `.gguf` 权重文件
-- **结果按优先级排序**（目录顺序）：sensevoice → fun_asr_nano → qwen_asr:1.7b → qwen_asr:0.6b → paraformer
+Windows 版根据 `config_server.py` 的模型路径检查所需的非空 ONNX / GGUF 文件，只列出本地可用的模型。列表保留 SenseVoice Small → Fun-ASR Nano → Qwen3-ASR → Paraformer 的顺序。Qwen 可在 Windows 下选择 1.7B 6bit、原版 1.7B 或 0.6B MXFP4，SenseVoice 和 Fun-ASR 也识别旧安装的单层解压目录。模型路径可以使用字面量、标准 `Path` 拼接和已知字段引用。
 
-**默认模型解析**（`resolve_default_model`）：
-1. `config_server.py` 当前选择优先（qwen 规格无效/auto → 按 RAM ≥16GB 选 1.7b / 0.6b）
-2. 指向的模型未安装 → 回退优先级第一项
+`resolve_default_model()` 优先选择已有的后台服务。新开服务时沿用设置中仍可用的模型。Qwen 自动规格依次尝试 1.7B 6bit → 原版 1.7B → 0.6B MXFP4。没有可用 Qwen 时沿用原引擎回退顺序。GUI 批量页的显式选择只指定本次服务启动的模型，设置页才保存启动偏好。
 
 **自动刷新**：CMainFrame 5s `WM_TIMER` 重扫 `models/`，列表 id/label 有变化才
 `SyncModelCombos()`（批量页 + 设置页两个下拉框同步，选择按 id 保留不跳变）。
 
 **模型加载协议**：`StartBatch` 传 `--model <id>` 给 `batch_transcribe.py`，
-由它写 `config_server.py` 并在模型不一致时自动重启服务端 —— GUI 不直接改配置。
+由它按需写入 `config_server.py` 并切换服务。批量页默认选择「自动（优先使用后台服务）」。
+启动 GUI 时会在后台检查配置的地址和端口，复用已就绪的服务。新版服务在加载模型前按端口占锁，GUI 的多个助手共用启动锁。旧版服务还在加载时，助手会匹配启动进程和配置的地址、端口，也能识别其他安装目录中使用同一地址和端口的官方旧版服务。如果检测到它退出，就尝试启动默认模型。重复打开窗口、连续转录和停止当前任务都可以沿用已就绪的服务。
 
-**验证结果**：打包版 `D:\tools\smalltools\CapsWriter-Offline\models/` 正确识别 3 个模型，
-默认选中 config 当前项 Qwen3-ASR 1.7B ✅
+`model_catalog` 回归测试覆盖了普通和自定义目录、残缺与空文件、两种旧解压布局、精确规格和自动回退。新 Qwen 规格使用 Windows 原版 v2.6 推理包装器和配套 DLL 验收。
 
 ---
 
@@ -404,7 +398,7 @@ Windows 不使用 macOS 的 MLX 引擎。C++ 版按 **GGUF 布局模糊匹配**�
 │  │  CProgressBar         │ PROGRESS_CLASSW │ 进度条 (PBS_SMOOTH)     │ │
 │  │  CListView            │ WC_LISTVIEWW    │ 日志列表 (LVS_REPORT)    │ │
 │  │  CStatic              │ STATIC          │ 信号灯 + Header Text      │ │
-│  │  CFileDialog          │ — (COMMDLG)     │ Browse 按钮 → 选文件      │ │
+│  │  IFileOpenDialog      │ — (COMDLG32)    │ 打开 → 选文件或文件夹     │ │
 │  │  CMenu                │ — (USER32)      │ 托盘右键菜单              │ │
 │  └───────────────────────────────────────────────────────────────────┘ │
 │                                                                       │
@@ -526,7 +520,7 @@ SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 | 4 | `ProgressLog::edit()` | 同 kind replace，分子变小才 append | — |
 | 5 | `update_batch_count()` | regex `待转录 N 个` / `[i/t]` / 发送/转录进度 | — |
 | 6 | `log_should_follow()` | `distance <= 36` | — |
-| 7 | `installed_model_choices()` | Win32 FindFirstFileW 模糊匹配 | ✅ 跨 models/ + models/mlx/ |
+| 7 | `installed_model_choices()` | 检查标准目录下的必需文件 | ✅ Windows ONNX / GGUF |
 | 8 | `read_model_choice()` | regex 读 config_server.py model_type | — |
 | 9 | `write_model_choice()` | regex replace model_type 行 | — |
 | 10 | `stamp_line_now()` | `std::format("[{:04d}-...]", now)` | — |
@@ -550,14 +544,14 @@ SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 - CreateProcessW + 匿名管道异步读
 - GenerateConsoleCtrlEvent + CreateToolhelp32Snapshot 进程树
 - 22 个 ShellCore 函数全部实现
-- 模型扫描（跨 models/ + models/mlx/ 布局）
+- 模型扫描（Windows ONNX / GGUF 布局）
 
 ### ✅ 阶段 2：Win32++ 原生控件 GUI
 - 所有 Batch 页控件（CEdit/CButton/CComboBox/CProgressBar/CListView/CStatic/CTabCtrl）
 - WM_APP_LOG → 日志追加 + 进度条更新
 - Lamp 颜色（WM_CTLCOLORSTATIC + CreateSolidBrush）
-- 托盘 Shell_NotifyIconW + TrackPopupMenuW
-- 文件对话框 CFileDialog(TRUE, ...) → Browse 按钮
+- 托盘 Shell_NotifyIconW + TrackPopupMenuEx
+- 单一「打开」入口，通过 IFileOpenDialog 选择文件或文件夹
 
 ### ✅ 阶段 3：端到端验证
 
@@ -588,15 +582,28 @@ SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 - 布局重排：边距 10→24，行高分行分组（路径行 / 选项行 / 模型+日志行带小标签 / 操作行），
   控件行高 28→34-40，日志区占满剩余空间
 
-### 📋 待完善（Post-release）
+### 当前版本验收
 
-- [ ] ConfigBridge：完整 dump/apply 流程（设置页「写入配置」当前是占位提示）
-- [ ] 模型切换 probePort 循环 40×0.5s (20s)
-- [ ] 关闭对话框 MessageBoxW 三按钮 + 记住选择
-- [ ] 窗口记忆大小/位置
-- [ ] 暗色主题 WM_SETTINGCHANGE 响应
-- [ ] IME 中文输入法（WM_IME_STARTCOMPOSITION / ENDCOMPOSITION）
-- [ ] 打包 zip（batch_transcribe.py 需一并分发）
+| 范围 | 2026-12-02 验收结果 |
+|---|---|
+| EXE 与托盘 | 原生探针验证了 EXE 的大小图标、托盘注册参数、版本 4 和旧版回调、菜单内容、恢复窗口和各命令分派。Windows 通知区域实际显示、右键选中菜单及系统打开文件仍待手动点验。 |
+| 安装目录 | 自动测试覆盖同目录、分目录和残缺安装。用系统选择器指定含中文和空格的安装目录后冷启动，确认直接打开 GUI。探针核对了日志和热词打开命令的路径。 |
+| 路径导入 | 用系统选择器选中了含中文和空格的文件、当前文件夹和子文件夹，取消保留原路径。验证了真实 Windows Unicode 剪贴板粘贴，以及跨进程拖放消息导入文件和文件夹并转录。资源管理器鼠标拖入仍待点验。 |
+| 关闭 | Windows 原生弹窗已验证取消、最小化到托盘及退出。临时注册表测试确认记住选择跨进程生效，并可改回每次询问。 |
+| 设置与界面 | 打包配置助手覆盖读取、保存、重新读取和无效值。设置页验证了 Tab 导航和 Enter 激活。两页在模拟 100% 至 200% 缩放下验证了最小窗口布局及 Segoe UI 字体缩放，跨显示器缩放仍待手动点验。 |
+| 日志 | 原生控件测试验证了四档即时筛选、切回 DEBUG 恢复明细、选区和容量限制。发送和转录各自更新当前进度行，切换等级时仍保留条数和状态更新。 |
+| 进程与模型 | 官方 v2.6 后端验证了 SenseVoice 实际转录并生成有效 SRT、TXT、JSON。重复准备和连续转录复用同一监听 PID 及进程组。跨安装目录的官方 v2.6 服务在端口尚未监听时被识别并等待，转录后仍为同一个监听 PID 和同一组四个进程。显式停止自己启动的服务后整组退出，重新启动和停止再次通过。Qwen3-ASR 用 Qwen3-ForcedAligner 生成了逐词时间戳。官方 v2.6 对最后一条 SRT 字幕的结束时间采用估算，可能超过音频时长。 |
+| 新增 Qwen 模型 | 在 v2.6 安装上叠加更新包，自动加载 1.7B 6bit，验证了真实 TXT、SRT、JSON、6bit 与 0.6B MXFP4 双向切换、重复任务复用、缺少 6bit 时回退及整组停止。任务选模保留原服务端设置。GPU 加速的速率、内存和字错率见 [Windows Qwen3-ASR 模型](docs/windows-qwen-models.md#gpu-实测)。 |
+| ZIP | 旧候选包已验证配置读写、端口检测、中文路径扫描和旧版安装。隔离的 Windows 桌面从解压后的主程序启动 SenseVoice，在发送长音频时点「停止转录」终止任务，保留同一监听进程和四个服务进程，再次开始并生成有效 SRT、TXT、JSON。本轮候选包增加五个服务端 Python 文件并重新校验成员与内容摘要。安装条件见 [Windows 图形界面](docs/windows-gui-install.md)。 |
+
+本地原生与 Python 回归覆盖安装检查、模型发现、并发复用、旧版启动失败恢复及分端口隔离。旧版跨目录服务在监听前需要可静态读取的配置，否则等它开始监听后才能识别。发布包需要通过对应提交的 Windows x64 打包验证和 macOS 批量后端回归。
+
+### 后续改进
+
+- [ ] 扩充设置页字段，覆盖更多客户端和服务端配置
+- [ ] 窗口记忆大小和位置
+- [ ] 暗色主题以及系统主题切换响应
+- [ ] 覆盖系统中文输入法组合输入的实机测试
 
 ---
 
@@ -741,7 +748,7 @@ STATIC 文字和 CHECKBOX 会残留白色/默认色块。
 | **已消除** Direct2D 自绘控件开发量大 | ✅ 已替换为 Win32++ 原生控件 | Win32++ 封装系统 Common Controls，零自绘 |
 | 管道读 stdout 阻塞 UI | 窗口不响应 | 异步 CreateFile OVERLAPPED + 读线程 + PostMessage |
 | Python 后端异常退出 | GUI 卡死 | ProcessManager 析构 CloseHandle + TerminateProcess 兜底 |
-| 关闭对话框 + 记住选择 | Swift 用 NSAlert | C++ MessageBoxW（简化版，够用） |
+| 关闭对话框 + 记住选择 | Swift 用 NSAlert | Windows 用 TaskDialogIndirect，关闭偏好保存在当前用户的注册表中 |
 | 进程树遍历 | Swift 用 /bin/ps | C++ CreateToolhelp32Snapshot + Process32First/Next |
 | SIGINT/SIGKILL | Swift 直接 kill() | C++ GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT) + TerminateProcess |
 | DPI 感知坐标乘错 | 控件错位 | 物理像素布局，WM_DPICHANGED → DoLayout 重新 MoveWindow |

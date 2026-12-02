@@ -96,7 +96,10 @@ bool SaveInstallDirectory(const std::wstring& path) {
 }
 
 bool OfferChooseFolder(const fs::path& path, const InstallCheck& check) {
-    std::wstring description = L"请选择包含服务端和配置文件的 CapsWriter 安装目录。有效的目录会在下次启动时自动使用。";
+    const auto* title = check.backend_ready ? L"缺少 CapsWriter 图形界面组件" : L"未找到完整的 CapsWriter 安装";
+    std::wstring description = check.backend_ready
+        ? L"已找到 CapsWriter 服务端。请将图形界面更新 ZIP 完整解压到服务端所在目录，然后重新打开 CapsWriter.exe。"
+        : L"请选择包含服务端和配置文件的 CapsWriter 安装目录。有效的目录会在下次启动时自动使用。";
     if (!path.empty()) description += L"\n\n当前检查：" + path.native();
     if (!check.missing.empty()) {
         description += L"\n缺少以下组件：";
@@ -107,7 +110,7 @@ bool OfferChooseFolder(const fs::path& path, const InstallCheck& check) {
     TASKDIALOGCONFIG dialog{};
     dialog.cbSize = sizeof(dialog);
     dialog.pszWindowTitle = L"CapsWriter";
-    dialog.pszMainInstruction = L"未找到完整的 CapsWriter 安装";
+    dialog.pszMainInstruction = title;
     dialog.pszContent = description.c_str();
     dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
     dialog.dwCommonButtons = TDCBF_CANCEL_BUTTON;

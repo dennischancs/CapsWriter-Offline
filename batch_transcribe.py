@@ -112,8 +112,13 @@ _QWEN_VARIANTS = (
 )
 MODEL_ARGUMENTS = (
     'sensevoice', 'fun_asr_nano', 'qwen_asr', 'paraformer',
-) + tuple('qwen_asr:' + item for item in _QWEN_VARIANTS)
+) + tuple('qwen_asr:' + item for item in _QWEN_VARIANTS) + ('qwen_asr:legacy', 'qwen_asr:auto')
 _MODEL_LABELS = {key: label for key, label in MODEL_CHOICES}
+_WINDOWS_QWEN_VARIANTS = ('auto', 'legacy', '1.7b-6bit', '0.6b-mxfp4')
+_WINDOWS_MODEL_OVERRIDE = 'CAPSWRITER_WIN_MODEL_OVERRIDE'
+_WINDOWS_QWEN_SETTING = re.compile(
+    r"""(?m)^(?P<prefix>[ \t]*qwen_gguf_variant\s*=\s*)(?P<quote>['\"])(?P<value>[A-Za-z0-9_.-]+)(?P=quote)"""
+)
 _VARIANT_RE = re.compile(
     r"""(?m)^(?P<indent>[ \t]*qwen_mlx_variant\s*=\s*)(?P<quote>['\"])(?P<value>[A-Za-z0-9_.-]+)(?P=quote)"""
 )
@@ -531,9 +536,17 @@ def record_loaded_model(started, config_text, path):
     if started is None:
         return False
     target = Path(path)
+    # Updated Windows servers write their actual model after the worker is ready.
+    if os.name == 'nt' and windows_model_runtime(target.parent.parent):
+        return False
     target.parent.mkdir(parents=True, exist_ok=True)
-    present = ready_qwen_dirs(target.resolve().parent.parent)
-    target.write_text(read_model_choice(config_text, present=present) + '\n', encoding='utf-8')
+    if os.name == 'nt':
+        engine = read_model_type(config_text)
+        choice = f'{engine}:legacy' if engine == 'qwen_asr' else engine
+    else:
+        present = ready_qwen_dirs(target.resolve().parent.parent)
+        choice = read_model_choice(config_text, present=present)
+    target.write_text(choice + '\n', encoding='utf-8')
     return True
 
 
@@ -636,6 +649,79 @@ def apply_model_choice(
     if updated is not None:
         path.write_text(updated, encoding='utf-8')
     return True
+
+
+def windows_model_runtime(root):
+    return (Path(root) / 'core' / 'server' / 'engines' / 'windows_models.py').is_file()
+
+
+def read_windows_qwen_variant(text):
+    match = _WINDOWS_QWEN_SETTING.search(text)
+    return match['value'].lower() if match else 'auto'
+
+
+def write_windows_qwen_variant(text, variant):
+    match = _WINDOWS_QWEN_SETTING.search(text)
+    if match:
+        return text[:match.start('value')] + variant + text[match.end('value'):]
+    model_assignment = re.search(r"(?m)^(?P<indent>[ \t]*)model_type\s*=.*$", text)
+    if model_assignment is None:
+        raise ValueError('config_server.py 里没有 model_type')
+    offset = model_assignment.end()
+    return text[:offset] + f"\n{model_assignment['indent']}qwen_gguf_variant = '{variant}'" + text[offset:]
+
+
+def windows_model_id(model):
+    return 'qwen_asr:legacy' if model == 'qwen_asr:1.7b' else model
+
+
+def apply_windows_model_choice(model, config_path=None, restart=None, loaded_model=None, config_stale=False,
+                               persist=True):
+    path = Path(config_path) if config_path is not None else ROOT / 'config_server.py'
+    text = path.read_text(encoding='utf-8')
+    model = windows_model_id(model)
+    engine, _, variant = model.partition(':')
+    current_engine = read_model_type(text)
+    current_variant = read_windows_qwen_variant(text)
+    updated_runtime = windows_model_runtime(path.parent)
+    if variant and (engine != 'qwen_asr' or variant not in _WINDOWS_QWEN_VARIANTS):
+        raise ValueError(f'不支持的 Windows 模型: {model}')
+    if variant in ('1.7b-6bit', '0.6b-mxfp4') and not updated_runtime:
+        raise RuntimeError('请选择已安装 Windows 模型更新的 CapsWriter 服务端目录。')
+
+    updated = text if engine == current_engine else write_model_type(text, engine)
+    if engine == 'qwen_asr' and updated_runtime and variant and variant != current_variant:
+        updated = write_windows_qwen_variant(updated, variant)
+
+    if not loaded_model:
+        # An updated server can launch with an override, so disk settings no
+        # longer establish what a running server without a marker loaded.
+        matches_loaded = not updated_runtime and updated == text
+    elif engine == 'qwen_asr':
+        requested_variant = (variant or current_variant) if updated_runtime else 'auto'
+        if requested_variant == 'auto':
+            matches_loaded = loaded_model.partition(':')[0] == engine
+        else:
+            matches_loaded = loaded_model == f'{engine}:{requested_variant}'
+    else:
+        matches_loaded = loaded_model == engine
+    # Persisting a variant we already have in memory needs no restart.
+    restart_required = not matches_loaded or config_stale
+    if restart is not None and restart_required:
+        print(f'正在重启服务端以加载 {windows_model_label(model)}。')
+        restart()
+    if persist and updated != text:
+        path.write_text(updated, encoding='utf-8')
+    print(f'模型: {windows_model_label(model)}')
+    return (persist and updated != text) or restart_required
+
+
+def windows_model_label(choice):
+    if choice == 'qwen_asr:legacy':
+        return 'Qwen3-ASR 1.7B'
+    if choice in ('qwen_asr', 'qwen_asr:auto'):
+        return 'Qwen3-ASR'
+    return model_label(choice)
 
 
 def windows_listener_processes(port):
@@ -968,20 +1054,23 @@ def restart_server_for_model(start: bool):
     restart_running_server(stop_legacy_workers=True)
 
 
-def launch_server(command, log_handle, port=None):
+def launch_server(command, log_handle, port=None, model_override=None):
     options = {'cwd': str(ROOT), 'stdout': log_handle, 'stderr': subprocess.STDOUT}
     if os.name != 'nt':
         return subprocess.Popen(command, start_new_session=True, **options)
     from capswriter_windows_server_job import launch_server_job
+    env = {**os.environ, _WINDOWS_MODEL_OVERRIDE: model_override} if model_override else None
     if not getattr(sys, 'frozen', False):
-        return launch_server_job(command, log_handle, ROOT, port)
+        return launch_server_job(command, log_handle, ROOT, port, env=env)
 
     # This is a separate PyInstaller application that can outlive this batch.
     # Don't make it use our onefile extraction directory to resolve its DLLs.
     import ctypes
     set_dll_directory = ctypes.windll.kernel32.SetDllDirectoryW
     set_dll_directory.argtypes = [ctypes.c_wchar_p]
-    env = {**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'}
+    if env is None:
+        env = dict(os.environ)
+    env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
     for key in tuple(env):
         if key.startswith('_PYI_'):
             del env[key]
@@ -1008,7 +1097,7 @@ def _wait_for_windows_server_startup(host, port, deadline):
         time.sleep(0.35)
 
 
-def ensure_server(start: bool, timeout: float, before_launch=None, select_running=None):
+def ensure_server(start: bool, timeout: float, before_launch=None, select_running=None, model_override=None):
     """连接或等待已有服务。只在确实需要启动时返回新建的进程。"""
     host, port = server_endpoint()
     deadline = time.monotonic() + timeout
@@ -1018,16 +1107,16 @@ def ensure_server(start: bool, timeout: float, before_launch=None, select_runnin
                 _wait_for_windows_server_startup(host, port, deadline)
             if select_running is not None and server_is_up(host, port, timeout=0.4):
                 select_running(port)
-            return _ensure_server_at(host, port, start, deadline, timeout, before_launch)
+            return _ensure_server_at(host, port, start, deadline, timeout, before_launch, model_override)
     if os.name == 'nt':
         if not server_is_up(host, port, timeout=0.4):
             raise RuntimeError(f'服务端 {host}:{port} 没开。请在远程主机启动服务端。')
         if select_running is not None:
             select_running(port)
-    return _ensure_server_at(host, port, start, deadline, timeout, before_launch)
+    return _ensure_server_at(host, port, start, deadline, timeout, before_launch, model_override)
 
 
-def _ensure_server_at(host, port, start, deadline, timeout, before_launch):
+def _ensure_server_at(host, port, start, deadline, timeout, before_launch, model_override):
     if server_is_up(host, port):
         print(f'服务端已在 {host}:{port}')
         return None
@@ -1044,7 +1133,7 @@ def _ensure_server_at(host, port, start, deadline, timeout, before_launch):
         before_launch()
     print(f'正在启动服务端，日志: {log_path}')
     with log_path.open('ab') as log_handle:
-        process = launch_server(command, log_handle, port)
+        process = launch_server(command, log_handle, port, model_override)
     ready = False
     try:
         while time.monotonic() < deadline:
@@ -1115,7 +1204,14 @@ def prepare_windows_server(model, timeout=SERVER_WAIT_SECONDS):
     except BatchInProgress as exc:
         return f'skipped {exc}'
     try:
-        process = ensure_server(True, timeout, before_launch=lambda: apply_model_choice(model) if model else None)
+        model = windows_model_id(model)
+        model_override = model if model and windows_model_runtime(ROOT) else None
+
+        def choose_model():
+            if model:
+                apply_windows_model_choice(model, persist=model_override is None)
+
+        process = ensure_server(True, timeout, before_launch=choose_model, model_override=model_override)
         listeners = windows_listener_processes(port)
         if process is not None:
             try:
@@ -1166,12 +1262,12 @@ def select_windows_server_model(model, port, start, gui):
         model_is_recorded = started is not None and recorded.stat().st_mtime >= started
     except OSError:
         model_is_recorded = False
-    apply_model_choice(
+    apply_windows_model_choice(
         model,
         restart=lambda: restart_server_for_model(start),
-        server_up=True,
         loaded_model=read_loaded_model(recorded) if model_is_recorded else None,
         config_stale=config_is_newer_than_server(config_path, started),
+        persist=not (gui and windows_model_runtime(ROOT)),
     )
 
 
@@ -1570,12 +1666,15 @@ async def run_batch(args: argparse.Namespace, stop: StopFlag | None = None) -> R
     notify_server = os.name == 'nt' and getattr(args, 'notify_server', False)
     start = not args.no_start_server
     if chosen and os.name == 'nt':
+        chosen = windows_model_id(chosen)
+        model_override = chosen if notify_server and windows_model_runtime(ROOT) else None
         select_running = None
         if not getattr(args, 'use_running_model', False):
             select_running = lambda port: select_windows_server_model(chosen, port, start, notify_server)
         server = ensure_server(
-            start, args.server_timeout, before_launch=lambda: apply_model_choice(chosen),
-            select_running=select_running,
+            start, args.server_timeout,
+            before_launch=lambda: apply_windows_model_choice(chosen, persist=model_override is None),
+            select_running=select_running, model_override=model_override,
         )
     elif chosen:
         host, port = server_endpoint()

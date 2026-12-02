@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <chrono>
 #include <ctime>
 #include <fstream>
@@ -24,6 +25,8 @@
 #include <iterator>
 #include <regex>
 #include <set>
+#include <system_error>
+#include <unordered_map>
 #include <cwctype>
 
 // Link with ws2_32 via CMakeLists.
@@ -239,79 +242,224 @@ std::string iso8601_now() {
 // ---------------------------------------------------------------------------
 
 namespace {
+struct ModelFile {
+    const wchar_t* name;
+    const char* path_setting = nullptr;
+    const char* argument = nullptr;
+};
+
 struct WindowsModel {
     const wchar_t* id;
     const wchar_t* label;
     const char* path_setting;
     const wchar_t* directory;
-    std::initializer_list<const wchar_t*> files;
+    std::initializer_list<ModelFile> files;
+    const char* argument_class = nullptr;
+    bool extracted_flat = false;
 };
 
 // Keep the required files aligned with ModelPaths and check_model.py.
-const WindowsModel kWindowsModels[] = {
-    {L"sensevoice", L"SenseVoice Small", "sensevoice_dir", L"SenseVoice-Small/Sensevoice-Small-ONNX",
-        {L"SenseVoice-Encoder.fp16.onnx", L"SenseVoice-CTC.fp16.onnx", L"tokenizer.bpe.model"}},
-    {L"fun_asr_nano", L"Fun-ASR Nano", "fun_asr_nano_gguf_dir", L"Fun-ASR-Nano/Fun-ASR-Nano-GGUF",
-        {L"Fun-ASR-Nano-Encoder-Adaptor.fp16.onnx", L"Fun-ASR-Nano-CTC.fp16.onnx",
-         L"Fun-ASR-Nano-Decoder.q5_k.gguf", L"tokens.txt"}},
-    {L"qwen_asr", L"Qwen3-ASR 1.7B", "qwen3_asr_gguf_dir", L"Qwen3-ASR/Qwen3-ASR-1.7B",
-        {L"qwen3_asr_encoder_frontend.onnx", L"qwen3_asr_encoder_backend.onnx", L"qwen3_asr_llm.gguf"}},
-    {L"paraformer", L"Paraformer", "paraformer_dir",
-        L"Paraformer/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-onnx",
-        {L"model.onnx", L"tokens.txt"}},
+const std::initializer_list<ModelFile> kQwenFiles = {
+    {L"qwen3_asr_encoder_frontend.onnx", "qwen3_asr_gguf_encoder_frontend", "encoder_frontend_fn"},
+    {L"qwen3_asr_encoder_backend.onnx", "qwen3_asr_gguf_encoder_backend", "encoder_backend_fn"},
+    {L"qwen3_asr_llm.gguf", "qwen3_asr_gguf_llm_decode", "llm_fn"},
 };
 
-using ModelPathSettings = std::vector<std::pair<std::string, std::string>>;
+const WindowsModel kWindowsModels[] = {
+    {L"sensevoice", L"SenseVoice Small", "sensevoice_dir", L"SenseVoice-Small/Sensevoice-Small-ONNX",
+        {{L"SenseVoice-Encoder.fp16.onnx", "sensevoice_encoder", "encoder_path"},
+         {L"SenseVoice-CTC.fp16.onnx", "sensevoice_decoder", "decoder_path"},
+         {L"tokenizer.bpe.model", "sensevoice_tokenizer", "tokenizer_path"}}, "SenseVoiceArgs", true},
+    {L"fun_asr_nano", L"Fun-ASR Nano", "fun_asr_nano_gguf_dir", L"Fun-ASR-Nano/Fun-ASR-Nano-GGUF",
+        {{L"Fun-ASR-Nano-Encoder-Adaptor.fp16.onnx", "fun_asr_nano_gguf_encoder_adaptor", "encoder_onnx_path"},
+         {L"Fun-ASR-Nano-CTC.fp16.onnx", "fun_asr_nano_gguf_ctc", "ctc_onnx_path"},
+         {L"Fun-ASR-Nano-Decoder.q5_k.gguf", "fun_asr_nano_gguf_llm_decode", "decoder_gguf_path"},
+         {L"tokens.txt", "fun_asr_nano_gguf_token", "tokens_path"}}, "FunASRNanoGGUFArgs", true},
+    {L"qwen_asr:1.7b-6bit", L"Qwen3-ASR 1.7B 6bit", nullptr, L"Qwen3-ASR/Qwen3-ASR-1.7B-6bit", kQwenFiles},
+    {L"qwen_asr:legacy", L"Qwen3-ASR 1.7B", "qwen3_asr_gguf_dir", L"Qwen3-ASR/Qwen3-ASR-1.7B",
+        kQwenFiles, "Qwen3ASRGGUFArgs"},
+    {L"qwen_asr:0.6b-mxfp4", L"Qwen3-ASR 0.6B MXFP4", nullptr, L"Qwen3-ASR/Qwen3-ASR-0.6B-MXFP4", kQwenFiles},
+    {L"paraformer", L"Paraformer", "paraformer_dir",
+        L"Paraformer/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-onnx",
+        {{L"model.onnx", "paraformer_model", "paraformer"},
+         {L"tokens.txt", "paraformer_tokens", "tokens"}}, "ParaformerArgs"},
+};
 
-ModelPathSettings read_model_path_settings(std::string_view config) {
-    static const std::regex class_start(R"(^class\s+ModelPaths\b.*:\s*(#.*)?$)");
-    static const std::regex assignment(R"(^[ \t]+([a-zA-Z0-9_]+)\s*=\s*(.*?)\s*\r?$)");
-    std::istringstream stream{std::string(config)};
-    ModelPathSettings settings;
-    std::string line;
-    bool in_model_paths = false;
-    while (std::getline(stream, line)) {
-        if (!in_model_paths) {
-            in_model_paths = std::regex_match(line, class_start);
-            continue;
-        }
-        if (line.empty() || line.front() == '\r' || line.front() == '#') continue;
-        if (line.front() != ' ' && line.front() != '\t') break;
-        std::smatch match;
-        if (std::regex_match(line, match, assignment)) settings.emplace_back(match[1], match[2]);
-    }
-    return settings;
+using ModelPathSettings = std::unordered_map<std::string, std::optional<fs::path>>;
+
+void trim_path_expression(std::string_view& expression) {
+    const auto start = expression.find_first_not_of(" \t");
+    expression.remove_prefix(start == std::string_view::npos ? expression.size() : start);
 }
 
-std::optional<fs::path> configured_directory(const ModelPathSettings& settings, std::string_view setting,
-                                              const fs::path& fallback, const fs::path& model_base = {}) {
-    auto found = std::find_if(settings.rbegin(), settings.rend(), [&](const auto& value) {
-        return value.first == setting;
-    });
-    if (found == settings.rend()) return fallback;
+std::optional<fs::path> take_path_literal(std::string_view& remaining) {
+    auto expression = remaining;
+    trim_path_expression(expression);
+    const bool raw = expression.starts_with('r') || expression.starts_with('R');
+    if (raw) expression.remove_prefix(1);
+    if (expression.empty() || (expression.front() != '\'' && expression.front() != '"')) return std::nullopt;
+    const char quote = expression.front();
+    std::u8string decoded;
+    for (size_t i = 1; i < expression.size(); ++i) {
+        const char ch = expression[i];
+        if (ch == quote) {
+            expression.remove_prefix(i + 1);
+            trim_path_expression(expression);
+            try {
+                auto path = fs::path(decoded);
+                remaining = expression;
+                return path;
+            } catch (const std::system_error&) {
+                return std::nullopt;
+            }
+        }
+        if (ch == '\\' && i + 1 < expression.size()) {
+            const char next = expression[++i];
+            if (raw || (next != '\\' && next != '\'' && next != '"')) {
+                if (!raw && std::string_view("abfnrtv01234567xNuU").find(next) != std::string_view::npos)
+                    return std::nullopt;
+                decoded.push_back(u8'\\');
+            }
+            decoded.push_back(static_cast<char8_t>(next));
+        } else {
+            decoded.push_back(static_cast<char8_t>(ch));
+        }
+    }
+    return std::nullopt;
+}
 
-    // ModelPaths uses pathlib joins. Read literal paths without executing Python at GUI startup.
-    static const std::regex explicit_path(R"re(^Path\([ \t]*(?:r?(['\"])(.*?)\1[ \t]*)?\)[ \t]*)re");
-    static const std::regex relative_path(R"(^model_dir\b[ \t]*)");
-    static const std::regex path_part(R"re(^/[ \t]*r?(['\"])(.*?)\1[ \t]*)re");
-    std::smatch match;
-    std::string expression = found->second;
+// Resolve the literal paths, pathlib joins and references used by the shipped config.
+// A configured expression we cannot resolve must not make a different file look installed.
+std::optional<fs::path> resolve_path_expression(std::string_view expression, const std::string& section,
+                                               const ModelPathSettings& settings) {
+    static const std::regex reference(R"(^((?:ModelPaths\.)?)([A-Za-z_]\w*)(?:\.(as_posix\(\)|name))?[ \t]*)");
+    std::match_results<std::string_view::const_iterator> match;
     fs::path result;
-    if (std::regex_search(expression, match, explicit_path)) {
-        result = fs::path(std::u8string(match[2].first, match[2].second));
-    } else if (!model_base.empty() && std::regex_search(expression, match, relative_path)) {
-        result = model_base;
+    if (expression.starts_with("Path(")) {
+        expression.remove_prefix(5);
+        trim_path_expression(expression);
+        if (!expression.starts_with(')')) {
+            const auto path = take_path_literal(expression);
+            if (!path || !expression.starts_with(')')) return std::nullopt;
+            result = *path;
+        }
+        expression.remove_prefix(1);
+        trim_path_expression(expression);
+    } else if (const auto path = take_path_literal(expression)) {
+        result = *path;
+    } else if (std::regex_search(expression.begin(), expression.end(), match, reference)) {
+        const auto key = (match[1].length() ? match[1].str() : section + ".") + match[2].str();
+        const auto found = settings.find(key);
+        if (found == settings.end() || !found->second) return std::nullopt;
+        result = match[3] == "name" ? found->second->filename() : *found->second;
+        expression.remove_prefix(static_cast<size_t>(match.length()));
     } else {
         return std::nullopt;
     }
-    expression = match.suffix().str();
-    while (std::regex_search(expression, match, path_part)) {
-        result /= fs::path(std::u8string(match[2].first, match[2].second));
-        expression = match.suffix().str();
+    while (expression.starts_with('/')) {
+        expression.remove_prefix(1);
+        const auto path = take_path_literal(expression);
+        if (!path) return std::nullopt;
+        result /= *path;
     }
     if (!expression.empty() && expression.front() != '#') return std::nullopt;
     return result;
 }
+
+ModelPathSettings read_model_path_settings(std::string_view config) {
+    static const std::regex class_start(R"re(^class\s+([A-Za-z_]\w*)(?:\([^)]*\))?\s*:\s*(#.*)?$)re");
+    static const std::regex assignment(R"(^([ \t]+)([A-Za-z_]\w*)[ \t]*=[ \t]*(.*?)[ \t\r]*$)");
+    std::istringstream stream{std::string(config)};
+    ModelPathSettings settings;
+    std::string section;
+    size_t class_indent = 0;
+    std::string line;
+    while (std::getline(stream, line)) {
+        if (line.ends_with('\r')) line.pop_back();
+        const auto content = line.find_first_not_of(" \t");
+        if (content == std::string::npos || line[content] == '#') continue;
+        std::smatch match;
+        if (content == 0) {
+            section = std::regex_match(line, match, class_start) ? match[1].str() : std::string{};
+            class_indent = 0;
+            continue;
+        }
+        if (section.empty()) continue;
+        if (class_indent == 0) class_indent = content;
+        if (content == class_indent && std::regex_match(line, match, assignment)) {
+            const auto key = section + "." + match[2].str();
+            auto value = resolve_path_expression(match[3].str(), section, settings);
+            settings.insert_or_assign(key, std::move(value));
+        }
+    }
+    return settings;
+}
+
+std::optional<fs::path> configured_path(const ModelPathSettings& settings, const std::string& key,
+                                        std::optional<fs::path> fallback) {
+    const auto found = settings.find(key);
+    return found == settings.end() ? std::move(fallback) : found->second;
+}
+
+bool ready_model_file(const fs::path& file) {
+    std::error_code error;
+    return fs::is_regular_file(file, error) && fs::file_size(file, error) > 0 && !error;
+}
+
+bool model_files_ready(const fs::path& root, const std::vector<fs::path>& files,
+                       const std::optional<fs::path>& flat_from) {
+    if (std::all_of(files.begin(), files.end(), [&](const auto& file) { return ready_model_file(root / file); }))
+        return true;
+    return flat_from && std::all_of(files.begin(), files.end(), [&](const auto& file) {
+        return file.parent_path() == *flat_from && ready_model_file(root / flat_from->parent_path() / file.filename());
+    });
+}
+
+bool model_files_ready(const WindowsModel& model, const fs::path& root, const std::optional<fs::path>& base,
+                       const ModelPathSettings& settings, bool updated_runtime) {
+    const auto standard = base ? std::optional{*base / model.directory} : std::nullopt;
+    if (!model.path_setting) {
+        return updated_runtime && standard && std::all_of(model.files.begin(), model.files.end(), [&](const auto& file) {
+            return ready_model_file(root / *standard / file.name);
+        });
+    }
+    const auto dir = configured_path(settings, std::string("ModelPaths.") + model.path_setting, standard);
+    const bool legacy_qwen = std::wstring_view(model.id) == L"qwen_asr:legacy";
+    const auto flat_from = updated_runtime && model.extracted_flat && dir == standard ? dir : std::nullopt;
+    const std::string argument_class = model.argument_class;
+    const auto argument_dir = legacy_qwen ? configured_path(settings, argument_class + ".model_dir", dir)
+                                          : std::nullopt;
+    std::vector<fs::path> checked_files;
+    std::vector<fs::path> engine_files;
+    for (const auto& file : model.files) {
+        const auto checked = configured_path(settings, std::string("ModelPaths.") + file.path_setting,
+                                             dir ? std::optional{*dir / file.name} : std::nullopt);
+        if (!legacy_qwen || !updated_runtime) {
+            if (!checked || checked->empty()) return false;
+            checked_files.push_back(*checked);
+        }
+        if (legacy_qwen) {
+            const auto name = configured_path(settings, argument_class + "." + file.argument,
+                                              checked ? std::optional{checked->filename()} : std::nullopt);
+            if (!argument_dir || !name || name->empty()) return false;
+            engine_files.push_back(*argument_dir / *name);
+        } else {
+            const auto path = configured_path(settings, argument_class + "." + file.argument, *checked);
+            if (!path || path->empty()) return false;
+            engine_files.push_back(*path);
+        }
+    }
+    return model_files_ready(root, checked_files, flat_from) && model_files_ready(root, engine_files, flat_from);
+}
+
+bool is_qwen_id(std::wstring_view id) {
+    return id == L"qwen_asr" || id.starts_with(L"qwen_asr:");
+}
+
+const std::regex kModelType(R"re(^([ \t]*model_type[ \t]*=[ \t]*)(['"])([A-Za-z0-9_]+)\2)re",
+    std::regex::multiline);
+const std::regex kWindowsVariant(R"re(^([ \t]*qwen_gguf_variant[ \t]*=[ \t]*)(['"])([A-Za-z0-9_.-]+)\2)re",
+    std::regex::multiline);
 } // namespace
 
 std::vector<ModelEntry> installed_model_choices(std::wstring_view root) {
@@ -319,17 +467,14 @@ std::vector<ModelEntry> installed_model_choices(std::wstring_view root) {
     const fs::path root_path(root);
     const auto config_text = read_file_text((root_path / L"config_server.py").native()).value_or("");
     const auto settings = read_model_path_settings(config_text);
-    const auto base = configured_directory(settings, "model_dir", L"models");
-    if (!base) return result;
+    const auto base = configured_path(settings, "ModelPaths.model_dir", L"models");
+    std::error_code error;
+    const bool updated_runtime = fs::is_regular_file(root_path / L"core/server/engines/windows_models.py", error);
     for (const auto& model : kWindowsModels) {
-        const auto dir = configured_directory(settings, model.path_setting, *base / model.directory, *base);
-        if (!dir) continue;
-        const bool installed = std::all_of(model.files.begin(), model.files.end(), [&](const wchar_t* file) {
-            std::error_code error;
-            const auto path = root_path / *dir / file;
-            return fs::is_regular_file(path, error) && fs::file_size(path, error) > 0 && !error;
-        });
-        if (installed) result.push_back({model.id, model.label});
+        if (model_files_ready(model, root_path, base, settings, updated_runtime)) {
+            const std::wstring_view id(model.id);
+            result.push_back({!updated_runtime && id == L"qwen_asr:legacy" ? L"qwen_asr" : model.id, model.label});
+        }
     }
     return result;
 }
@@ -338,49 +483,44 @@ std::wstring resolve_default_model(std::wstring_view root, const std::vector<Mod
     if (installed.empty()) return {};
     auto config = read_file_text((fs::path(root) / L"config_server.py").native());
     if (config) {
-        auto choice = read_model_choice(*config);
+        const auto choice = read_model_choice(*config);
         if (choice) {
-            // The Qwen variant in ServerConfig selects macOS MLX weights only.
-            if (choice->starts_with("qwen_asr:")) *choice = "qwen_asr";
             const std::wstring id(choice->begin(), choice->end());
-            for (const auto& model : installed) {
-                if (model.id == id) return model.id;
+            const auto has_model = [&](std::wstring_view selected) {
+                return std::any_of(installed.begin(), installed.end(),
+                    [&](const ModelEntry& model) { return model.id == selected; });
+            };
+            if (has_model(id)) return id;
+            if (is_qwen_id(id)) {
+                if (has_model(L"qwen_asr")) return L"qwen_asr";  // Legacy service knows one GGUF layout.
+                if (std::any_of(installed.begin(), installed.end(), [](const ModelEntry& model) {
+                    return is_qwen_id(model.id);
+                })) {
+                    // Let the updated service resolve its automatic priority without pinning a model.
+                    return id == L"qwen_asr" ? id : L"qwen_asr:auto";
+                }
             }
         }
     }
-    return installed.front().id;
+    const auto& fallback = installed.front().id;
+    return is_qwen_id(fallback) && fallback != L"qwen_asr" ? L"qwen_asr:auto" : fallback;
 }
 
 // ---------------------------------------------------------------------------
-// model_type + qwen_mlx_variant read/write on config_server.py.
+// Windows model_type and optional qwen_gguf_variant in config_server.py.
 // ---------------------------------------------------------------------------
 
 std::optional<std::string> read_model_choice(std::string_view config_text) {
     std::string text(config_text);
 
-    // model_type = '...'
-    static const std::regex kType(R"(^[ \t]*model_type\s*=\s*['\"]([A-Za-z0-9_]+)['\"])", std::regex::multiline);
     std::smatch m;
-    if (!std::regex_search(text, m, kType)) return std::nullopt;
-    std::string engine = m[1].str();
-
-    // qwen_mlx_variant = '...'
-    static const std::regex kVariant(R"(^\s*qwen_mlx_variant\s*=\s*['\"]([A-Za-z0-9_.-]+)['\"])");
-    std::string variant;
-    std::istringstream ss(text);
-    std::string line;
-    while (std::getline(ss, line)) {
-        std::smatch vm;
-        if (std::regex_search(line, vm, kVariant)) { variant = vm[1].str(); break; }
-    }
-
-    // Only qwen_asr carries a variant. Windows 只有 1.7b / 0.6b 两种规格，
-    // 其余（含 MLX 量化名）视为 auto，由 resolve_default_model 按内存解析。
-    if (engine == "qwen_asr") {
-        if (variant == "1.7" || variant == "1.7b" || variant == "1.7b-8bit") return "qwen_asr:1.7b";
-        if (variant == "0.6" || variant == "0.6b" || variant == "0.6b-8bit") return "qwen_asr:0.6b";
-        if (variant.empty()) return "qwen_asr";
-        return "qwen_asr:auto";
+    if (!std::regex_search(text, m, kModelType)) return std::nullopt;
+    const std::string engine = m[3].str();
+    if (engine == "qwen_asr" && std::regex_search(text, m, kWindowsVariant)) {
+        std::string variant = m[3].str();
+        std::transform(variant.begin(), variant.end(), variant.begin(),
+            [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (variant != "auto") return engine + ":" + variant;
     }
     return engine;
 }
@@ -391,19 +531,24 @@ bool write_model_choice(std::string& config_text, std::string_view choice) {
     std::string engine = colon == std::string::npos ? choice_str : choice_str.substr(0, colon);
     std::string variant = colon == std::string::npos ? "" : choice_str.substr(colon + 1);
 
-    static const std::regex kType(R"(model_type\s*=\s*['\"])[^'\"]+(['\"])");
     std::smatch tm;
-    if (!std::regex_search(config_text, tm, kType)) return false;
-    config_text.replace(tm[0].first, tm[0].second,
-        "model_type = '" + engine + "'");
+    if (!std::regex_search(config_text, tm, kModelType)) return false;
+    config_text.replace(static_cast<size_t>(tm.position(3)), static_cast<size_t>(tm.length(3)), engine);
 
     if (engine != "qwen_asr" || variant.empty()) return true;
 
-    static const std::regex kVariant(R"(^\s*qwen_mlx_variant\s*=\s*['\"])[^'\"]+(['\"])", std::regex::multiline);
     std::smatch vm;
-    if (!std::regex_search(config_text, vm, kVariant)) return false;
-    config_text.replace(vm[0].first, vm[0].second,
-        "  qwen_mlx_variant = '" + variant + "'");
+    if (std::regex_search(config_text, vm, kWindowsVariant)) {
+        config_text.replace(static_cast<size_t>(vm.position(3)), static_cast<size_t>(vm.length(3)), variant);
+    } else {
+        if (!std::regex_search(config_text, tm, kModelType)) return false;
+        const auto indent = tm[1].str();
+        const auto eol = config_text.find('\n', static_cast<size_t>(tm.position()));
+        const char* newline = eol != std::string::npos && eol > 0 && config_text[eol - 1] == '\r' ? "\r\n" : "\n";
+        const auto position = eol == std::string::npos ? config_text.size() : eol + 1;
+        const auto line = indent.substr(0, indent.find_first_not_of(" \t")) + "qwen_gguf_variant = '" + variant + "'";
+        config_text.insert(position, eol == std::string::npos ? newline + line : line + newline);
+    }
     return true;
 }
 
@@ -477,6 +622,7 @@ namespace {
 bool accepts_model(const std::string& model) {
     static const std::set<std::string> kIds = {
         "sensevoice", "fun_asr_nano", "qwen_asr", "paraformer", "qwen_asr:1.7b", "qwen_asr:0.6b",
+        "qwen_asr:auto", "qwen_asr:legacy", "qwen_asr:1.7b-6bit", "qwen_asr:0.6b-mxfp4",
     };
     return kIds.contains(model);
 }
@@ -502,19 +648,8 @@ std::vector<std::wstring> batch_arguments(
 
     args.push_back(trimmed);
 
-    // Build --model value.
-    if (model.find(':') == std::string::npos) {
-        std::wstring w(model.begin(), model.end());
-        args.push_back(L"--model");
-        args.push_back(w);
-    } else {
-        // "qwen_asr:1.7b" → --model qwen_asr --qwen-variant 1.7b
-        auto colon = model.find(':');
-        std::wstring w_engine(model.begin(), model.begin() + colon);
-        std::wstring w_variant(model.begin() + colon + 1, model.end());
-        args.push_back(L"--model");
-        args.push_back(w_engine);
-    }
+    args.push_back(L"--model");
+    args.emplace_back(model.begin(), model.end());
 
     if (!recursive)   args.push_back(L"--no-recursive");
     if (!split_long)  args.push_back(L"--no-long-fallback");
