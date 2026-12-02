@@ -339,23 +339,29 @@ Swift 版硬编码 `mlx/SenseVoiceSmall/model.safetensors`。C++ 版做了**模�
 │  │  └─ app.Run() → GetMessageW → DispatchMessageW                    │ │
 │  └───────────────────────────────────────────────────────────────────┘ │
 │                                                                       │
-│  ┌─ CMainFrame (Win32++ CFrame) ────────────────────────────────────┐ │
+│  ┌─ CMainFrame (Win32++ CWnd, NOT CFrame!) ─────────────────────────┐ │
 │  │                                                                   │ │
-│  │  构造器: UseReBar(FALSE), UseToolBar(FALSE), UseThemes(TRUE)      │ │
+│  │  PreRegisterClass(WNDCLASS):                                      │ │
+│  │    wc.lpszClassName = "CapsWriterMainWnd"                         │ │
+│  │    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION)  // default     │ │
 │  │                                                                   │ │
-│  │  OnCreate(): CWnd::OnCreate(cs)   ← 跳过 CFrame::OnCreate        │ │
-│  │    ├── [重要] CFrame::OnCreate 需要 .rc 里的                     │ │
-│  │    │          IDW_MAIN icon/menu/accelerator — 会崩溃！            │ │
+│  │  PreCreate(CREATESTRUCT): WS_OVERLAPPEDWINDOW, 900×660            │ │
+│  │                                                                   │ │
+│  │  OnCreate(): CWnd::OnCreate(cs)  ← 基类是 CWnd，不是 CFrame！     │ │
+│  │    ├── Load icon: assets/icon.ico (LoadImageW LR_LOADFROMFILE)    │ │
+│  │    │   fallback → resource IDI_CAPSWITER_ICON → IDI_APPLICATION    │ │
+│  │    ├── SetClassLongPtr(GCLP_HICON=-14, GCLP_HICONSM=-34)          │ │
 │  │    ├── CreateBatchPage() → 全部原生控件 CreateEx                   │ │
-│  │    ├── CreateSettingsPage() → CStatic 占位                        │ │
 │  │    ├── pApp->AttachTray(GetHwnd())                                │ │
 │  │    ├── pApp->RefreshModels() → model_cb_.ResetContent/AddString   │ │
 │  │    └── DoLayout() → MoveWindow 绝对坐标布局                        │ │
 │  │                                                                   │ │
+│  │  OnDestroy(): PostQuitMessage(0)                                   │ │
+│  │                                                                   │ │
 │  │  WndProc():                                                       │ │
 │  │    ├── WM_TRAYICON (callback_message) → HandleTrayMessage         │ │
 │  │    ├── WM_APP_LOG / WM_APP_BATCH_* → HandleAppMessage             │ │
-│  │    └── CFrame::WndProc 兜底                                       │ │
+│  │    └── CWnd::WndProc 兜底                                         │ │
 │  │                                                                   │ │
 │  │  OnMessageReflect():                                              │ │
 │  │    └── WM_CTLCOLORSTATIC + lamp_static_.GetHwnd()                │ │
