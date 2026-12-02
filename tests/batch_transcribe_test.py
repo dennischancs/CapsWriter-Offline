@@ -204,6 +204,12 @@ class WindowsModelSwitchTest(unittest.TestCase):
                     self.assertTrue(batch.server_is_up(*endpoint))
 
     def test_warmup_waits_for_manually_started_legacy_server(self):
+        self.verify_manually_started_legacy_server(exits=False)
+
+    def test_warmup_recovers_if_manually_started_legacy_server_exits(self):
+        self.verify_manually_started_legacy_server(exits=True)
+
+    def verify_manually_started_legacy_server(self, *, exits):
         with tempfile.TemporaryDirectory(prefix='CapsWriter 手动启动 ') as temp:
             root = Path(temp).resolve()
             endpoint = self.unused_endpoint()
@@ -231,13 +237,21 @@ class WindowsModelSwitchTest(unittest.TestCase):
                         self.wait_for_marker(observed)
                         self.assertFalse(batch.server_is_up(*endpoint, timeout=0.2))
                         self.assertIsNone(helper.poll())
+                        if exits:
+                            legacy.terminate()
+                            legacy.wait(timeout=5)
                         (root / 'listen').touch()
                         output = self.helper_output(helper)
                     self.assertIn(f'ready {endpoint[0]}:{endpoint[1]}', output.splitlines())
-                    self.assertNotIn('prepared-server ', output)
-                    self.assertEqual(config.read_text(encoding='utf-8'), original)
-                    self.assertEqual(len(list(root.glob('starting-*'))), 1)
-                    self.assertIsNone(legacy.poll())
+                    if exits:
+                        self.assertIn('prepared-server ', output)
+                        self.assertIn("model_type = 'fun_asr_nano'", config.read_text(encoding='utf-8'))
+                        self.assertEqual(len(list(root.glob('starting-*'))), 2)
+                    else:
+                        self.assertNotIn('prepared-server ', output)
+                        self.assertEqual(config.read_text(encoding='utf-8'), original)
+                        self.assertEqual(len(list(root.glob('starting-*'))), 1)
+                        self.assertIsNone(legacy.poll())
                 finally:
                     (root / 'stop').touch()
                     try:
@@ -262,8 +276,15 @@ class WindowsModelSwitchTest(unittest.TestCase):
                 "import socket, time\n"
                 "with socket.socket() as listener:\n"
                 f"    listener.bind({endpoint!r})\n"
-                "    listener.listen(8)\n"
-                "    time.sleep(60)\n",
+                "    listener.listen()\n"
+                "    listener.settimeout(0.5)\n"
+                "    deadline = time.monotonic() + 90\n"
+                "    while time.monotonic() < deadline:\n"
+                "        try:\n"
+                "            connection, _ = listener.accept()\n"
+                "        except TimeoutError:\n"
+                "            continue\n"
+                "        connection.close()\n",
                 encoding='utf-8',
             )
             media = root / 'sample.wav'
@@ -280,10 +301,13 @@ class WindowsModelSwitchTest(unittest.TestCase):
 
             def run(*options):
                 args = batch.build_parser().parse_args([
-                    '--notify-server', '--force', '--server-timeout', '5', *options, str(media),
+                    '--notify-server', '--force', '--server-timeout', '25', *options, str(media),
                 ])
                 with contextlib.redirect_stdout(io.StringIO()) as output:
-                    report = asyncio.run(batch.run_batch(args))
+                    try:
+                        report = asyncio.run(batch.run_batch(args))
+                    except RuntimeError as exc:
+                        raise AssertionError(output.getvalue()) from exc
                 self.assertEqual(report.ok, [str(media.resolve())])
                 return output.getvalue()
 

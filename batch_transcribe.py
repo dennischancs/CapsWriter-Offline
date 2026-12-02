@@ -700,7 +700,7 @@ def windows_install_server(process, root):
     return script.is_absolute() and script.resolve() == (root / 'start_server.py').resolve()
 
 
-def _windows_starting_server(port):
+def _windows_server_guard_present(port):
     from capswriter_windows_server_guard import server_port_mutex_name
     import win32api
     import win32event
@@ -713,9 +713,13 @@ def _windows_starting_server(port):
             return True
         if exc.winerror != 2:
             raise
+        return False
     else:
         win32api.CloseHandle(mutex)
         return True
+
+
+def _windows_starting_legacy_server_pids():
     # Legacy builds have no startup lock and bind only after the model loads.
     # Match their exact executable/script and ignore detached worker processes.
     rows = _windows_process_rows("""
@@ -724,13 +728,13 @@ $listening = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue 
 Get-CimInstance Win32_Process -Filter "Name = 'start_server.exe' OR Name LIKE 'python%.exe'" |
     Select-Object *, @{Name='Listening'; Expression={$listening -contains $_.ProcessId}}
 """)
-    return any(
-        windows_install_server(row, ROOT)
+    return {
+        row['Pid'] for row in rows
+        if windows_install_server(row, ROOT)
         and not re.search(r'(?i)--multiprocessing-fork|multiprocessing\.(?:spawn|resource_tracker|forkserver)',
                           row.get('Command') or '')
         and not row.get('Listening')
-        for row in rows
-    )
+    }
 
 
 @contextmanager
@@ -833,18 +837,30 @@ def launch_server(command, log_handle, port=None):
         set_dll_directory(sys._MEIPASS)
 
 
+def _wait_for_windows_server_startup(host, port, deadline):
+    guarded = _windows_server_guard_present(port)
+    legacy_pids = set() if guarded else _windows_starting_legacy_server_pids()
+    if not guarded and not legacy_pids:
+        return
+
+    print(f'正在等待后台服务端 {host}:{port}')
+    while not server_is_up(host, port, timeout=0.4):
+        # If startup failed before listening, let the helper try its own server.
+        if not _windows_server_guard_present(port) and not any(map(_pid_alive, legacy_pids)):
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f'已有后台服务端正在启动，等待 {host}:{port} 超时。')
+        time.sleep(0.35)
+
+
 def ensure_server(start: bool, timeout: float, before_launch=None, select_running=None):
     """连接或等待已有服务。只在确实需要启动时返回新建的进程。"""
     host, port = server_endpoint()
     deadline = time.monotonic() + timeout
     if os.name == 'nt' and is_loopback(host):
         with _windows_server_launch_lock(port, deadline):
-            if not server_is_up(host, port, timeout=0.4) and _windows_starting_server(port):
-                print(f'正在等待后台服务端 {host}:{port}')
-                while time.monotonic() < deadline and not server_is_up(host, port, timeout=0.4):
-                    time.sleep(0.35)
-                if not server_is_up(host, port, timeout=0.4):
-                    raise RuntimeError(f'已有后台服务端正在启动，等待 {host}:{port} 超时。')
+            if not server_is_up(host, port, timeout=0.4):
+                _wait_for_windows_server_startup(host, port, deadline)
             if select_running is not None and server_is_up(host, port, timeout=0.4):
                 select_running(port)
             return _ensure_server_at(host, port, start, deadline, timeout, before_launch)
