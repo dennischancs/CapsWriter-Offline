@@ -2533,5 +2533,10 @@ def lead_process_group(setpgrp=None) -> bool:
 
 
 if __name__ == '__main__':
+    if os.name == 'nt':
+        # The GUI reads UTF-8 pipes even when Windows uses a legacy code page.
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None:
+                stream.reconfigure(encoding='utf-8', line_buffering=True)
     lead_process_group()
     sys.exit(main())

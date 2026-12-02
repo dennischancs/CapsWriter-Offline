@@ -128,7 +128,8 @@ class WindowsModelSwitchTest(unittest.TestCase):
                     batch.stop_prepared_windows_server(f'{identity[1]}:{int(identity[2]) - 1}')
                     self.assertTrue(batch.server_is_up(host, port))
                 finally:
-                    batch.stop_prepared_windows_server(identity[0].split()[1])
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        batch.stop_prepared_windows_server(identity[0].split()[1])
                 self.assertFalse(batch.server_is_up(host, port, timeout=0.4))
 
     def test_running_batch_lock_can_be_checked_without_stopping_its_owner(self):
@@ -195,9 +196,10 @@ class BatchPathTest(unittest.TestCase):
             root = Path(temp)
             media = root / '口述片段.wav'
             media.touch()
+            env = dict(os.environ, PYTHONIOENCODING='cp1252') if os.name == 'nt' else None
             result = subprocess.run(
                 [sys.executable, '-X', 'utf8', str(Path(batch.__file__).resolve()), str(root), '--dry-run'],
-                capture_output=True, encoding='utf-8', check=True, timeout=10,
+                capture_output=True, encoding='utf-8', check=True, timeout=10, env=env,
             )
             self.assertIn('待转录 1 个', result.stdout)
             self.assertIn(str(media.resolve()), result.stdout)
