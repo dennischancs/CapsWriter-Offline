@@ -4,7 +4,9 @@ Windows 图形界面适用于 Windows 10/11 x64，提供批量转录、常用设
 
 ## 安装
 
-已有 CapsWriter-Offline v2.6 Windows x64 的用户，从更新 ZIP 复制 `CapsWriter.exe` 到 `start_server.exe` 和 `start_client.exe` 所在目录，双击即可使用。新用户先下载并解压[官方完整包](https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/v2.6/CapsWriter-Offline-20260914.zip)，再按下方说明安装至少一个模型。
+已有 CapsWriter-Offline v2.6 Windows x64 的用户，从更新 ZIP 复制 `CapsWriter.exe` 到 `start_server.exe` 和 `start_client.exe` 所在目录，双击即可使用。新用户先解压官方完整包，再按下方说明安装至少一个模型。[下载 Windows GUI v2.8](https://github.com/dennischancs/CapsWriter-Offline/releases/download/v2.8/CapsWriter-Windows-GUI-x64-v2.8.zip) · [下载官方 v2.6 完整包](https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/v2.6/CapsWriter-Offline-20260914.zip)
+
+更新 ZIP 包含 `CapsWriter.exe`、安装说明和模型说明。GUI 使用原安装目录中的 FFmpeg 和模型权重。
 
 GUI 自带 Python 和辅助代码，第一次启动会把这些组件展开到当前用户的本地应用数据目录。GUI 自动使用原目录的配置、热词和模型，并复用已有后台服务。若把 GUI 放在其他位置，首次启动时选择原版安装目录，之后会自动使用该目录。
 
@@ -34,5 +36,6 @@ AMD Radeon 780M 的实测表明，两款量化 Qwen 同时启用 DirectML 和 Vu
 ## 转录和托盘
 
 - 在「批量转录」页点「打开…」选择文件或文件夹，也可直接输入、粘贴路径，或从资源管理器拖入。成功转录后，音视频旁会生成同名的 `.srt`、`.txt` 和 `.json` 文件。
+- 日志框支持选中并复制文本。切换日志等级可筛选已有日志，发送和转录进度各自更新当前行。
 - 关闭窗口时可选择「最小化到托盘」「退出应用」或「取消」。勾选「记住这次选择，下次不再询问」后，程序会沿用保存的行为。「设置」里的「关闭窗口时」可以改回「每次询问」。
-- 单击 Windows 通知区域的 CapsWriter 图标可恢复窗口。也可在隐藏图标中查找。
+- 单击 Windows 通知区域的 CapsWriter 图标可恢复窗口。右键菜单可以打开原安装目录下的日志目录和热词文件，也可恢复关闭询问或退出。可在隐藏图标中查找图标。

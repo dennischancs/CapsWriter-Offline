@@ -48,6 +48,8 @@ Apple Silicon 上，SenseVoice、Fun-ASR-Nano、Qwen3-ASR 使用 `models/mlx/` �
 - [角色功能如何使用](docs/角色功能如何使用.md) — LLM 角色配置、输出模式、创建新角色
 - [识别语言如何配置](docs/识别语言如何配置.md) — 各引擎语言支持范围与配置方法
 - [文件转录功能如何使用](docs/文件转录功能如何使用.md) — 拖拽转字幕、时间戳对齐
+- [Windows 图形界面](docs/windows-gui-install.md) — 安装、设置与批量转录
+- [Windows Qwen3-ASR 模型](docs/windows-qwen-models.md) — 权重获取、量化与 GPU 实测
 - [显卡加速的若干问题](docs/显卡加速的若干问题.md) — DirectML、Vulkan 加速配置
 - [模型下载的若干问题](docs/模型下载的若干问题.md) — 引擎选择、模型下载、目录结构
 - [常见问题](docs/常见问题.md) — FAQ
@@ -55,7 +57,7 @@ Apple Silicon 上，SenseVoice、Fun-ASR-Nano、Qwen3-ASR 使用 `models/mlx/` �
 - [模型对比](模型对比.md) — 这台 Mac mini M4 上四个 MLX 模型的耗时、字错率和 GPU 占用，没有录音正文
 - [优化计划](优化计划.md) — SenseVoice Small 要把字错率收到 10% 以内；神经引擎只做一次对照，不拿它提精度
 
-当前版本是 `2.38.0`，只认 `pyproject.toml`。
+源码包版本以 `pyproject.toml` 为准，当前为 `2.38.0`。Windows 图形界面更新包的版本为 `v2.8`。
 
 
 ## 💻 平台支持
@@ -106,13 +108,19 @@ CapsWriter 的特别之处在于追求：
 
 ## 🎬 快速开始
 
-将 Windows 批量转录图形界面的 `CapsWriter.exe` 放到官方 v2.6 的 `start_server.exe` 和 `start_client.exe` 同目录即可启动。GUI 自带 Python，转录时调用同目录的 `FFmpeg.exe`。见 [Windows 图形界面](docs/windows-gui-install.md)。
+### Windows 批量转录
 
-1.  **准备环境**：确保安装了[原版后端所需的 VC++ 运行库](https://learn.microsoft.com/zh-cn/cpp/windows/latest-supported-vc-redist)。若用原版命令行客户端转录文件，请安装 [FFmpeg](https://ffmpeg.org/download.html) 并将其加入 PATH。
-2.  **下载解压**：下载 [Latest Release](https://github.com/HaujetZhao/CapsWriter-Offline/releases/latest) 里的软件本体，再到 [Models Release](https://github.com/HaujetZhao/CapsWriter-Offline/releases/tag/models) 下载模型压缩包，将模型解压，放入 `models` 文件夹中对应模型的文件夹里。
-3.  **启动服务**：双击 `start_server.exe`，**它会自动最小化到托盘菜单**。
-4.  **启动听写**：双击 `start_client.exe`，**它会自动最小化到托盘菜单**。
-5.  **开始录音**：按住 `CapsLock键` 或 `鼠标侧键X2` 就可以说话了！
+1. 已安装官方 v2.6 Windows x64 时，解压更新 ZIP，将其中的 `CapsWriter.exe` 复制到 `start_server.exe` 和 `start_client.exe` 同目录。新用户先解压官方完整包，再安装至少一个模型。[下载 Windows GUI v2.8](https://github.com/dennischancs/CapsWriter-Offline/releases/download/v2.8/CapsWriter-Windows-GUI-x64-v2.8.zip) · [下载官方 v2.6 完整包](https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/v2.6/CapsWriter-Offline-20260914.zip) · [模型安装](docs/windows-gui-install.md#模型)
+2. 双击 `CapsWriter.exe`。GUI 自带 Python，转录音视频时直接调用安装目录里的 `FFmpeg.exe`。如果目录中缺少该文件，将它复制到 `start_server.exe` 同目录。[安装说明](docs/windows-gui-install.md)
+3. 点一次「打开…」选择文件或文件夹，也可以输入路径、粘贴或拖入。点「开始转录」后，结果会写到原音视频旁边。[批量转录用法](docs/文件转录功能如何使用.md)
+
+### Windows 实时听写
+
+1. 安装原版服务端所需的 VC++ 运行库。使用原版客户端进行文件转录时，将 FFmpeg 加入系统 PATH。[依赖安装说明](docs/环境依赖安装说明.md)
+2. 解压官方 v2.6 完整包，将模型解压到 `models` 中对应的目录。[下载完整包](https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/v2.6/CapsWriter-Offline-20260914.zip) · [原版模型下载](https://github.com/HaujetZhao/CapsWriter-Offline/releases/tag/models)
+3. 双击 `start_server.exe` 启动服务。服务端会自动最小化到托盘。
+4. 双击 `start_client.exe` 启动听写。客户端会自动最小化到托盘。
+5. 按住 `CapsLock` 或鼠标侧键 `X2` 说话，松开后输入识别结果。
 
 
 ## ⚙️ 个性化配置

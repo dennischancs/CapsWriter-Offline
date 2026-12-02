@@ -1,5 +1,13 @@
 # 更新日志
 
+## Windows GUI v2.8（2026-12-02）
+
+- 将 `CapsWriter.exe` 放在官方 v2.6 的 `start_server.exe` 和 `start_client.exe` 同目录即可启动。GUI 内置 Python，转录时调用原安装目录里的 `FFmpeg.exe`。
+- 批量转录提供一个「打开…」入口，支持路径输入、粘贴和拖放。日志可复制、可按等级筛选，发送和转录进度各自原位更新。
+- 托盘菜单可恢复窗口、打开日志目录或热词文件。关闭窗口可选择最小化到托盘或退出，并记住选择。
+- 启动后在后台准备模型并优先复用已有服务。支持本地 Qwen3-ASR 1.7B 6bit 和 0.6B MXFP4。Qwen 自动启动时优先查找 1.7B 6bit，缺少时依次查找原版 1.7B 和 0.6B MXFP4。
+- 发布前通过 Windows x64 打包和官方 v2.6 安装验证，以及 macOS 批量后端回归。三款本地模型均完成实际转录。[发布记录](https://github.com/dennischancs/CapsWriter-Offline/releases/tag/v2.8) · [验收记录](../win-gui-dev-plan.md#v28-验收与发布)
+
 ## v2.38.0
 
 - **默认安装包少两份量化**：`./build-macos.sh` 打进包的 MLX 只有 SenseVoice Small、Qwen3-ASR 0.6B mxfp4、1.7B 6bit，以及对齐器。0.6B 6bit 和 1.7B 4bit 还在仓库的 `models/mlx/`，不进包。放进新目录后点「刷新」仍能选。`auto` 不到 16GB 会用包里的 0.6B mxfp4，16GB 及以上会用 1.7B 6bit。
