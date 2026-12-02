@@ -5,6 +5,7 @@ markdown
 numpy
 ollama
 openai
+psutil
 pyclip
 pynput
 pypinyin

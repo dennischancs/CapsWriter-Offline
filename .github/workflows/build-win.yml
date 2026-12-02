@@ -45,7 +45,8 @@ jobs:
 
   verify-portable:
     name: Batch backend on macOS
-    runs-on: macos-latest
+    # The hosted ARM64 queue repeatedly cancelled this job before it started.
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

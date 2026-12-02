@@ -204,12 +204,12 @@ class WindowsModelSwitchTest(unittest.TestCase):
                     self.assertTrue(batch.server_is_up(*endpoint))
 
     def test_warmup_waits_for_manually_started_legacy_server(self):
-        self.verify_manually_started_legacy_server(exits=False)
+        self.verify_manually_started_legacy_server(exits=False, relative=True)
 
     def test_warmup_recovers_if_manually_started_legacy_server_exits(self):
         self.verify_manually_started_legacy_server(exits=True)
 
-    def verify_manually_started_legacy_server(self, *, exits):
+    def verify_manually_started_legacy_server(self, *, exits, relative=False):
         with tempfile.TemporaryDirectory(prefix='CapsWriter 手动启动 ') as temp:
             root = Path(temp).resolve()
             endpoint = self.unused_endpoint()
@@ -219,8 +219,8 @@ class WindowsModelSwitchTest(unittest.TestCase):
             observed = root / 'waiting-for-existing-server'
 
             with self.delayed_server(root, endpoint, root), subprocess.Popen(
-                [sys._base_executable, '-u', str(root / 'start_server.py')],
-                creationflags=subprocess.CREATE_NO_WINDOW,
+                [sys._base_executable, '-u', 'start_server.py' if relative else str(root / 'start_server.py')],
+                cwd=root, creationflags=subprocess.CREATE_NO_WINDOW,
             ) as legacy:
                 try:
                     self.wait_for_marker(root / f'starting-{root.name}-{legacy.pid}')
@@ -259,6 +259,110 @@ class WindowsModelSwitchTest(unittest.TestCase):
                     except subprocess.TimeoutExpired:
                         legacy.kill()
                         legacy.wait(timeout=5)
+
+    def test_warmup_reuses_legacy_server_from_another_install(self):
+        self.verify_peer_legacy_server(same_port=True)
+
+    def test_warmup_ignores_legacy_server_on_a_different_port(self):
+        self.verify_peer_legacy_server(same_port=False)
+
+    def test_startup_filters_same_install_by_known_config(self):
+        with tempfile.TemporaryDirectory(prefix='CapsWriter 本地端口 ') as temp:
+            root = Path(temp).resolve()
+            server = {'Exe': str(root / 'start_server.exe'), 'Pid': 42}
+            config = root / 'config_server.py'
+            with patch.object(batch, 'ROOT', root), patch.object(batch, '_windows_process_rows', return_value=[server]):
+                for addr, port, expected in (
+                    ("'0.0.0.0'", "'6017'", set()),
+                    ("'127.0.0.2'", "'6016'", set()),
+                    ('get_bind_address()', "'6017'", set()),
+                    ("'0.0.0.0'", "'6016'", {42}),
+                    ("'0.0.0.0'", 'get_port()', {42}),
+                ):
+                    with self.subTest(addr=addr, port=port):
+                        config.write_text(f'class ServerConfig:\n    addr = {addr}\n    port = {port}\n', encoding='utf-8')
+                        self.assertEqual(batch._windows_starting_legacy_server_pids('127.0.0.1', 6016), expected)
+
+    def test_warmup_ignores_unrelated_script_with_same_name(self):
+        self.verify_peer_legacy_server(same_port=True, capswriter=False)
+
+    def test_startup_skips_only_the_listening_bootloader_family(self):
+        with tempfile.TemporaryDirectory(prefix='CapsWriter 服务进程 ') as temp:
+            root = Path(temp).resolve()
+            exe = str(root / 'start_server.exe')
+            processes = [
+                dict(Exe=exe, Pid=40, Parent=1, Started=100),
+                dict(Exe=exe, Pid=41, Parent=40, Started=150, Listening=True),
+                dict(Exe=exe, Pid=42, Parent=41, Started=200),
+                dict(Exe=exe, Pid=43, Parent=1, Started=300),
+                dict(Exe=exe, Pid=44, Parent=40, Started=90),  # Parent PID was reused.
+            ]
+            with patch.object(batch, 'ROOT', root), patch.object(batch, '_windows_process_rows', return_value=processes):
+                self.assertEqual(batch._windows_starting_legacy_server_pids('127.0.0.1', 6016), {43, 44})
+
+    def verify_peer_legacy_server(self, *, same_port, capswriter=True):
+        with tempfile.TemporaryDirectory(prefix='CapsWriter 独立安装 ') as temp:
+            root = Path(temp).resolve()
+            helper_root = root / '本地安装'
+            peer_root = root / '另一安装'
+            helper_root.mkdir()
+            peer_root.mkdir()
+            endpoint = self.unused_endpoint()
+            peer_endpoint = endpoint if same_port else self.unused_endpoint()
+            while not same_port and peer_endpoint == endpoint:
+                peer_endpoint = self.unused_endpoint()
+            observed = root / 'waiting-for-peer'
+            should_reuse = same_port and capswriter
+
+            with self.delayed_server(helper_root, endpoint, helper_root), self.delayed_server(peer_root, peer_endpoint, peer_root):
+                script = peer_root / 'start_server.py'
+                if capswriter:
+                    server = peer_root / 'core' / 'server'
+                    server.mkdir(parents=True)
+                    (server / 'app.py').write_text('class CapsWriterServer:\n    pass\n', encoding='utf-8')
+                    (peer_root / 'config_client.py').touch()
+                    (peer_root / 'config_server.py').write_text(
+                        f"class ServerConfig:\n    addr = '0.0.0.0'\n    port = {str(peer_endpoint[1])!r}\n",
+                        encoding='utf-8',
+                    )
+                    script.write_text(
+                        'from core.server.app import CapsWriterServer\n' + script.read_text(encoding='utf-8'),
+                        encoding='utf-8',
+                    )
+                with subprocess.Popen(
+                    [sys._base_executable, '-X', 'utf8', str(script)], cwd=peer_root,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                ) as peer:
+                    try:
+                        self.wait_for_marker(peer_root / f'starting-{peer_root.name}-{peer.pid}')
+                        code = (
+                            "import builtins\n"
+                            "def observe_wait(*values, **options):\n"
+                            "    if values and str(values[0]).startswith('正在等待后台服务端 '):\n"
+                            f"        Path({str(observed)!r}).touch()\n"
+                            "    builtins.print(*values, **options)\n"
+                            "batch.print = observe_wait\n"
+                            "print(batch.prepare_windows_server(None, timeout=20))\n"
+                        )
+                        with self.helper_process(helper_root, endpoint, code) as helper:
+                            if should_reuse:
+                                self.wait_for_marker(observed)
+                                (peer_root / 'listen').touch()
+                            else:
+                                (helper_root / 'listen').touch()
+                            output = self.helper_output(helper)
+                        self.assertIn(f'ready {endpoint[0]}:{endpoint[1]}', output.splitlines())
+                        self.assertEqual(observed.exists(), should_reuse)
+                        self.assertEqual('prepared-server ' in output, not should_reuse)
+                        self.assertEqual(len(list(helper_root.glob('starting-*'))), int(not should_reuse))
+                        self.assertIsNone(peer.poll())
+                    finally:
+                        (peer_root / 'stop').touch()
+                        try:
+                            peer.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            peer.kill()
+                            peer.wait(timeout=5)
 
     def test_batch_leaves_server_running_until_owning_window_requests_stop(self):
         import win32api
@@ -391,14 +495,21 @@ class WindowsModelSwitchTest(unittest.TestCase):
                 "import socket, time\n"
                 "with socket.socket() as listener:\n"
                 f"    listener.bind(({host!r}, {port}))\n"
-                "    listener.listen(8)\n"
-                "    time.sleep(25)\n",
+                "    listener.listen()\n"
+                "    listener.settimeout(0.5)\n"
+                "    deadline = time.monotonic() + 90\n"
+                "    while time.monotonic() < deadline:\n"
+                "        try:\n"
+                "            connection, _ = listener.accept()\n"
+                "        except TimeoutError:\n"
+                "            continue\n"
+                "        connection.close()\n",
                 encoding='utf-8',
             )
             with (patch.object(batch, 'ROOT', root), patch.object(batch, 'server_endpoint', return_value=(host, port))):
                 output = io.StringIO()
                 with contextlib.redirect_stdout(output):
-                    self.assertEqual(batch.prepare_windows_server('fun_asr_nano', timeout=5), f'ready {host}:{port}')
+                    self.assertEqual(batch.prepare_windows_server('fun_asr_nano', timeout=25), f'ready {host}:{port}')
                 identity = re.search(r'^prepared-server (\d+):(\d+)$', output.getvalue(), re.MULTILINE)
                 self.assertIsNotNone(identity, output.getvalue())
                 try:

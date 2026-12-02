@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import ipaddress
 import json
@@ -719,21 +720,175 @@ def _windows_server_guard_present(port):
         return True
 
 
-def _windows_starting_legacy_server_pids():
+def _windows_server_entry(process):
+    """Identify a direct script or executable without changing stop ownership."""
+    executable = Path(process.get('Exe') or '')
+    if not executable.is_absolute():
+        return None
+    if executable.name.lower() == 'start_server.exe':
+        return executable.resolve()
+
+    command = process.get('Command') or ''
+    if not executable.stem.lower().startswith('python') or 'start_server.py' not in command.lower():
+        return None
+
+    import win32api
+    import pywintypes
+
+    try:
+        args = iter(win32api.CommandLineToArgv(command)[1:])
+        for arg in args:
+            if arg in ('-X', '-W'):
+                next(args, None)
+            elif arg == '--':
+                arg = next(args, '')
+                break
+            elif not arg.startswith('-'):
+                break
+            elif arg not in ('-u', '-B', '-E', '-I', '-s', '-S', '-P') and not arg.startswith(('-X', '-W')):
+                return None  # -c, -m and other modes do not run the script argument.
+        else:
+            return None
+
+        script = Path(arg)
+        if script.name.lower() != 'start_server.py':
+            return None
+        if not script.is_absolute():
+            if script.anchor:
+                return None  # A drive-relative path depends on the launching shell.
+            try:
+                import psutil
+            except ImportError:
+                return None
+            try:
+                script = Path(psutil.Process(process['Pid']).cwd()) / script
+            except psutil.Error:
+                return None
+        return script.resolve(strict=True)
+    except (OSError, pywintypes.error):
+        return None
+
+
+def _windows_peer_server(entry):
+    """Recognize the files shipped with a legacy CapsWriter installation."""
+    root = entry.parent
+    try:
+        if not (root / 'config_client.py').is_file():
+            return False
+        app = ast.parse((root / 'core' / 'server' / 'app.py').read_bytes())
+        if not any(isinstance(node, ast.ClassDef) and node.name == 'CapsWriterServer' for node in app.body):
+            return False
+        if entry.suffix.lower() == '.py':
+            main = ast.parse(entry.read_bytes())
+            if not any(isinstance(node, ast.ImportFrom) and node.module == 'core.server.app'
+                       and any(name.name == 'CapsWriterServer' for name in node.names) for node in ast.walk(main)):
+                return False
+
+        return (root / 'config_server.py').is_file()
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return False
+
+
+def _windows_server_endpoint_match(root, endpoint):
+    """Return None if the configured address or port cannot be read statically."""
+    try:
+        config = ast.parse((root / 'config_server.py').read_bytes())
+        server = next(node for node in config.body if isinstance(node, ast.ClassDef) and node.name == 'ServerConfig')
+        settings = {}
+        for node in server.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id in ('addr', 'port'):
+                        settings[target.id] = node.value.value if isinstance(node.value, ast.Constant) else None
+    except (OSError, SyntaxError, StopIteration, ValueError, RecursionError):
+        return None
+
+    host, port = endpoint
+    addr = settings.get('addr')
+    addr_match = _windows_bind_matches_host(addr, host) if isinstance(addr, str) else None
+    try:
+        configured_port = settings.get('port')
+        port_match = int(configured_port) == port if type(configured_port) in (str, int) else None
+    except ValueError:
+        port_match = None
+    if addr_match is False or port_match is False:
+        return False
+    return True if addr_match and port_match else None
+
+
+def _windows_bind_matches_host(addr, host):
+    addr = addr.lower()
+    host = host.lower()
+    localhost = (ipaddress.IPv4Address('127.0.0.1'), ipaddress.IPv6Address('::1'))
+    try:
+        targets = localhost if host == 'localhost' else (ipaddress.ip_address(host),)
+        bindings = localhost if addr == 'localhost' else (ipaddress.ip_address(addr),)
+    except ValueError:
+        return None  # A hostname could resolve to the requested address.
+    return any(target == binding or (binding.is_unspecified and binding.version == target.version)
+               for target in targets for binding in bindings)
+
+
+def _windows_capswriter_server(process, endpoint=None):
+    if re.search(r'(?i)--multiprocessing-fork|multiprocessing\.(?:spawn|resource_tracker|forkserver)',
+                 process.get('Command') or ''):
+        return False
+    try:
+        if windows_install_server(process, ROOT):
+            root = ROOT
+            own = True
+        else:
+            entry = _windows_server_entry(process)
+            if entry is None:
+                return False
+            root = entry.parent
+            own = root == ROOT.resolve()
+            if not own and not _windows_peer_server(entry):
+                return False
+        if endpoint is None:
+            return True  # The kernel already identified the listener's port.
+        matches = _windows_server_endpoint_match(root, endpoint)
+        return matches is True or (own and matches is None)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _windows_listening_bootloader_pids(rows):
+    # A PyInstaller launch can have several processes with the server image.
+    bootloaders = {
+        row['Pid']: row for row in rows
+        if Path(row.get('Exe') or '').name.lower() == 'start_server.exe'
+    }
+
+    def launcher_pid(row):
+        image = Path(row['Exe'])
+        while (parent := bootloaders.get(row.get('Parent'))) is not None:
+            started = row.get('Started')
+            parent_started = parent.get('Started')
+            if (not isinstance(started, int) or not isinstance(parent_started, int)
+                    or parent_started >= started or Path(parent['Exe']) != image):
+                break
+            row = parent
+        return row['Pid']
+
+    launchers = {pid: launcher_pid(row) for pid, row in bootloaders.items()}
+    listening = {launchers[pid] for pid, row in bootloaders.items() if row.get('Listening')}
+    return {pid for pid, launcher in launchers.items() if launcher in listening}
+
+
+def _windows_starting_legacy_server_pids(host, port):
     # Legacy builds have no startup lock and bind only after the model loads.
-    # Match their exact executable/script and ignore detached worker processes.
     rows = _windows_process_rows("""
 $listening = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
     Select-Object -ExpandProperty OwningProcess -Unique)
 Get-CimInstance Win32_Process -Filter "Name = 'start_server.exe' OR Name LIKE 'python%.exe'" |
     Select-Object *, @{Name='Listening'; Expression={$listening -contains $_.ProcessId}}
 """)
+    listening_bootloaders = _windows_listening_bootloader_pids(rows)
     return {
         row['Pid'] for row in rows
-        if windows_install_server(row, ROOT)
-        and not re.search(r'(?i)--multiprocessing-fork|multiprocessing\.(?:spawn|resource_tracker|forkserver)',
-                          row.get('Command') or '')
-        and not row.get('Listening')
+        if not row.get('Listening') and row['Pid'] not in listening_bootloaders
+        and _windows_capswriter_server(row, (host, port))
     }
 
 
@@ -839,7 +994,7 @@ def launch_server(command, log_handle, port=None):
 
 def _wait_for_windows_server_startup(host, port, deadline):
     guarded = _windows_server_guard_present(port)
-    legacy_pids = set() if guarded else _windows_starting_legacy_server_pids()
+    legacy_pids = set() if guarded else _windows_starting_legacy_server_pids(host, port)
     if not guarded and not legacy_pids:
         return
 
@@ -968,11 +1123,7 @@ def prepare_windows_server(model, timeout=SERVER_WAIT_SECONDS):
                 return f'ready {host}:{port}'
             finally:
                 process.close()
-        if listeners and all(
-            windows_install_server(row, ROOT)
-            or Path(row.get('Exe') or '').name.lower() == 'start_server.exe'
-            for row in listeners
-        ):
+        if listeners and all(_windows_capswriter_server(row) for row in listeners):
             return f'ready {host}:{port}'
         return f'skipped 无法确认 {host}:{port} 是 CapsWriter 服务端'
     finally:
