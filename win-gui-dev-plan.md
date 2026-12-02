@@ -160,8 +160,7 @@ Window 启动
        │       └── NO  → launchPrepare()
        │
        └── launchPrepare()
-            ├── CreateProcessW: python -c "import batch_transcribe as b; print(b.prepare_server(start=True, timeout=180))"
-            │   或 bundled: batch_transcribe.exe --prepare
+            ├── CreateProcessW: python -u batch_transcribe.py --prepare
             ├── 匿名管道 Redirected stdout → ReadFile 异步线程
             │   └── WM_APP_LOG → MainFrame::HandleAppMessage
             │        ├── plain_log_line() → 去 ANSI 转义码
@@ -184,7 +183,7 @@ Window 启动
        │
        └── ProcessManager::Start(batchArguments(...))
             ├── busy = true, 发 WM_APP_BATCH_STARTED
-            ├── CreateProcessW (batch_transcribe.exe, args)
+            ├── CreateProcessW (python -u batch_transcribe.py, args)
             ├── 同上异步管道读 stdout
             └── 进程退出 → WM_APP_BATCH_DONE / WM_APP_BATCH_FAILED
 ```
@@ -440,7 +439,7 @@ Windows 版根据 `config_server.py` 的模型路径检查所需的非空 ONNX /
 │                        │  CreateProcessW (STARTF_USESTDHANDLES, CREATE_NO_WINDOW)
 │                        ▼
 │  ┌──────────────────────────────────────────────────────────────────────┐
-│  │  start_server.exe / batch_transcribe.exe / python.exe                 │
+│  │  start_server.exe / python.exe (运行 batch_transcribe.py)             │
 │  │  └── core/server/ (ONNX Runtime / MLX / GGUF 引擎)                  │
 │  │  └── core/protocol.py (WebSocket JSON 协议)                         │
 │  │  └── config_client.py / config_server.py                            │
@@ -594,7 +593,7 @@ SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 | 日志 | 原生控件测试验证了四档即时筛选、切回 DEBUG 恢复明细、选区和容量限制。发送和转录各自更新当前进度行，切换等级时仍保留条数和状态更新。 |
 | 进程与模型 | 官方 v2.6 后端验证了 SenseVoice 实际转录并生成有效 SRT、TXT、JSON。重复准备和连续转录复用同一监听 PID 及进程组。跨安装目录的官方 v2.6 服务在端口尚未监听时被识别并等待，转录后仍为同一个监听 PID 和同一组四个进程。显式停止自己启动的服务后整组退出，重新启动和停止再次通过。Qwen3-ASR 用 Qwen3-ForcedAligner 生成了逐词时间戳。官方 v2.6 对最后一条 SRT 字幕的结束时间采用估算，可能超过音频时长。 |
 | 新增 Qwen 模型 | 在 v2.6 安装上叠加更新包，自动加载 1.7B 6bit，验证了真实 TXT、SRT、JSON、6bit 与 0.6B MXFP4 双向切换、重复任务复用、缺少 6bit 时回退及整组停止。任务选模保留原服务端设置。GPU 加速的速率、内存和字错率见 [Windows Qwen3-ASR 模型](docs/windows-qwen-models.md#gpu-实测)。 |
-| ZIP | 旧候选包已验证配置读写、端口检测、中文路径扫描和旧版安装。隔离的 Windows 桌面从解压后的主程序启动 SenseVoice，在发送长音频时点「停止转录」终止任务，保留同一监听进程和四个服务进程，再次开始并生成有效 SRT、TXT、JSON。本轮候选包增加五个服务端 Python 文件并重新校验成员与内容摘要。安装条件见 [Windows 图形界面](docs/windows-gui-install.md)。 |
+| ZIP | 更新包提供 `CapsWriter.exe`、Python 脚本和依赖清单。Windows 打包冒烟覆盖解压后的配置读写、端口检测与中文路径扫描。安装条件见 [Windows 图形界面](docs/windows-gui-install.md)。 |
 
 本地原生与 Python 回归覆盖安装检查、模型发现、并发复用、旧版启动失败恢复及分端口隔离。旧版跨目录服务在监听前需要可静态读取的配置，否则等它开始监听后才能识别。发布包需要通过对应提交的 Windows x64 打包验证和 macOS 批量后端回归。
 

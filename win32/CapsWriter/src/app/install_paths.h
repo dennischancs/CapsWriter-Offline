@@ -2,15 +2,12 @@
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 struct ToolPaths {
     std::wstring root_dir;
-    std::wstring batch_exe;
-    std::wstring config_exe;
-    bool use_python_for_batch = false;
-    bool use_python_for_config = false;
-    bool batch_needs_install_root = false;
+    std::wstring python_exe;
 };
 
 struct InstallCheck {
@@ -20,6 +17,6 @@ struct InstallCheck {
     bool ready() const { return missing.empty(); }
 };
 
+std::filesystem::path FindPathPython(std::wstring_view path);
 InstallCheck CheckInstallation(const std::filesystem::path& root,
-                               const std::filesystem::path& gui_dir,
-                               const std::filesystem::path& python);
+                               const std::filesystem::path& path_python);

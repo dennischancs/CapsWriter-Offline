@@ -43,16 +43,21 @@ int ApplyFixture() {
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc == 2 && std::wstring_view(argv[1]) == L"dump") {
-        std::cout << kDump << std::string(65536, ' ');
-        return 0;
+    if (argc > 1) {
+        if (argc != 6 || std::wstring_view(argv[1]) != L"-X" || std::wstring_view(argv[2]) != L"utf8" ||
+            std::wstring_view(argv[3]) != L"-m" || std::wstring_view(argv[4]) != L"core.tools.config_form") return 1;
+        if (std::wstring_view(argv[5]) == L"dump") {
+            std::cout << kDump << std::string(65536, ' ');
+            return 0;
+        }
+        if (std::wstring_view(argv[5]) == L"apply") return ApplyFixture();
+        return 1;
     }
-    if (argc == 2 && std::wstring_view(argv[1]) == L"apply") return ApplyFixture();
 
     wchar_t executable[32768]{};
     const DWORD length = GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
     if (!length || length == std::size(executable)) return 1;
-    ConfigBridge bridge(L"", executable, false);
+    ConfigBridge bridge(L"", executable);
     const auto initial = bridge.DumpConfig();
     if (!initial.fields || initial.fields->address != L"测试.example" || initial.fields->port != L"6016"
         || initial.fields->threshold != L"0.3" || initial.fields->model != L"qwen_asr"

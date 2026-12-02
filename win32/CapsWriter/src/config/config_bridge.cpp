@@ -88,8 +88,8 @@ struct Apartment {
 };
 }
 
-ConfigBridge::ConfigBridge(std::wstring root_dir, std::wstring config_exe, bool use_python)
-    : root_dir_(std::move(root_dir)), config_exe_(std::move(config_exe)), use_python_(use_python) {}
+ConfigBridge::ConfigBridge(std::wstring root_dir, std::wstring python_exe)
+    : root_dir_(std::move(root_dir)), python_exe_(std::move(python_exe)) {}
 
 ConfigBridge::RunResult ConfigBridge::Run(const wchar_t* command, const std::string& input) const {
     UniqueHandle output_read, output_write, input_read, input_write;
@@ -102,9 +102,7 @@ ConfigBridge::RunResult ConfigBridge::Run(const wchar_t* command, const std::str
     HandleList handle_list;
     if (!handle_list.Initialize(child_handles)) return {{}, L"无法连接到配置工具。"};
 
-    std::wstring cmd = L"\"" + config_exe_ + L"\"";
-    if (use_python_) cmd += L" -X utf8 -m core.tools.config_form";
-    cmd += std::wstring(L" ") + command;
+    std::wstring cmd = L"\"" + python_exe_ + L"\" -X utf8 -m core.tools.config_form " + command;
 
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof(startup);
@@ -114,7 +112,7 @@ ConfigBridge::RunResult ConfigBridge::Run(const wchar_t* command, const std::str
     startup.StartupInfo.hStdError = output_write.get();
     startup.lpAttributeList = handle_list.attributes;
     PROCESS_INFORMATION process{};
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+    if (!CreateProcessW(python_exe_.c_str(), cmd.data(), nullptr, nullptr, TRUE,
                         CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
                         root_dir_.empty() ? nullptr : root_dir_.c_str(), &startup.StartupInfo, &process)) {
         return {{}, L"无法启动配置工具。请检查 CapsWriter 后端目录或 Python 是否已安装。"};

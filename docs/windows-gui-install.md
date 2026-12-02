@@ -7,21 +7,24 @@ Windows 图形界面适用于 Windows 10/11 x64，提供批量转录、常用设
 1. 准备官方 CapsWriter-Offline v2.6 Windows x64 完整包。解压后应有 `start_server.exe`、`core`、`internal`、`config_client.py` 和 `config_server.py`。[下载完整包](https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/v2.6/CapsWriter-Offline-20260914.zip)
 2. 从托盘退出正在运行的 CapsWriter，并关闭 `start_server.exe` 和 `start_client.exe`。如需回退，可先备份下面表中已有的同名文件。
 3. 将图形界面更新 ZIP 的内容解压到 `start_server.exe` 所在目录。合并 `core` 文件夹并替换 ZIP 中的同名文件，保留原有的 `config_client.py`、`config_server.py`、热词和模型。保留 v2.6 自带的 `core/server/engines/llama/llama.py`、同目录下的 `bin` 和其中的 DLL。包装器和 DLL 需要配套使用。
-4. 安装 FFmpeg，把它的 `bin` 添加到 Windows `PATH`。在新开的终端运行 `ffmpeg -version` 和 `ffprobe -version` 确认可用，再启动 `CapsWriter.exe`。如果提示选择安装目录，选中 `start_server.exe` 所在的文件夹。
+4. 准备可通过 `PATH` 运行的 Windows x64 Python。打开终端，进入 `start_server.exe` 所在目录，执行 `python -m pip install -r requirements-win-gui.txt`。如果使用安装目录下的 `.venv`，执行 `.venv\Scripts\python.exe -m pip install -r requirements-win-gui.txt`。
+5. 安装 FFmpeg，把它的 `bin` 添加到 Windows `PATH`。在新开的终端运行 `ffmpeg -version` 和 `ffprobe -version` 确认可用，再启动 `CapsWriter.exe`。如果提示选择安装目录，选中 `start_server.exe` 所在的文件夹。
 
 | 文件 | 用途 |
 | --- | --- |
 | `CapsWriter.exe` | 批量转录、设置和托盘界面 |
-| `batch_transcribe.exe` | 调用服务端转录文件 |
-| `config_form.exe` | 读取和保存配置 |
+| `batch_transcribe.py` | 调用服务端转录文件 |
+| `core/tools/config_form.py` | 读取和保存配置 |
+| `capswriter_windows_server_guard.py`、`capswriter_windows_server_job.py` | 复用后台服务并管理进程组 |
+| `requirements-win-gui.txt` | 两个 Python 脚本的运行依赖 |
 | `core/server/engines/windows_models.py`、`core/server/engines/factory.py` | 查找并加载 Windows 模型 |
 | `core/server/worker/check_model.py`、`core/server/worker/model_loader.py`、`core/server/worker/process_manager.py` | 检查模型文件、加载启动时指定的模型并记录实际规格 |
 | `README.md` | 本安装说明 |
 | `windows-qwen-models.md` | 新增 Qwen 权重的来源、转换方法与校验值 |
 
-两个辅助程序自带 Python 运行时。模型和 FFmpeg 单独安装。将三个 EXE 放在独立目录时，仍需把 ZIP 内的 `core` 合并到服务端安装目录，才能使用新增的 Qwen 规格。
+GUI 更新 ZIP 内的可执行文件是 `CapsWriter.exe`。官方完整包继续提供 `start_server.exe` 和 `start_client.exe`。批量转录和设置由 GUI 通过 Python 直接运行对应脚本。模型和 FFmpeg 单独安装。
 
-如果启动时提示缺少 `config_form.exe`，请把同一个 GUI 更新 ZIP 中的三个 EXE 一起解压到 `start_server.exe` 所在目录。官方 v2.6 完整包提供服务端，但不包含 GUI 和配置助手。
+从测试候选版升级时，可在退出 GUI 后移走旧的 `batch_transcribe.exe` 和 `config_form.exe`。如果提示缺少 Python 或脚本，按提示检查 `PATH` 或重新解压整个更新 ZIP 到服务端目录。
 
 ## 模型
 

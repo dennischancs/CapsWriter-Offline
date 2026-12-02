@@ -1,4 +1,5 @@
-pyinstaller
+# Python dependencies for the Windows GUI's batch client. The ASR server uses
+# the dependencies already included in the official Windows installation.
 colorama
 keyboard
 markdown

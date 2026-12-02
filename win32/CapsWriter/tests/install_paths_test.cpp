@@ -30,40 +30,47 @@ int main() {
         };
         const auto gui = base / L"图形界面";
         const auto separate = base / L"已有 安装";
-        put(gui / L"batch_transcribe.exe");
-        put(gui / L"config_form.exe");
-        const auto gui_only = CheckInstallation(gui, gui, {});
+        const auto python_dir = base / L"Python 安装";
+        const auto python = python_dir / L"python.exe";
+        const auto alias_dir = base / L"WindowsApps";
+        put(python);
+        put(alias_dir / L"python.exe");
+        auto path = alias_dir.native() + L";;\"" + python_dir.native() + L"\"";
+        Require(FindPathPython(path) == python, "PATH discovery should skip the Store alias");
+        Require(FindPathPython(alias_dir.native()).empty(), "the Store alias is not a runtime");
+
+        put(gui / L"CapsWriter.exe");
+        const auto gui_only = CheckInstallation(gui, {});
         Require(!gui_only.ready() && !gui_only.backend_ready, "GUI without a backend was accepted");
-        const auto incomplete_update = base / L"缺配置助手";
-        backend(incomplete_update, L"start_server.exe", put);
-        put(incomplete_update / L"batch_transcribe.exe");
-        const auto missing_helper = CheckInstallation(incomplete_update, incomplete_update, {});
-        Require(missing_helper.backend_ready && !missing_helper.ready() && missing_helper.missing.size() == 1 &&
-                missing_helper.missing.front().starts_with(L"config_form.exe"),
-                "the missing configuration helper should be distinguished from a missing backend");
         backend(separate, L"start_server.exe", put);
+        put(separate / L"batch_transcribe.py");
         put(separate / L"batch_transcribe.exe");
         put(separate / L"config_form.exe");
-        const auto split = CheckInstallation(separate, gui, {});
-        Require(split.ready() && split.tools.root_dir == separate &&
-                split.tools.batch_exe == gui / L"batch_transcribe.exe" &&
-                split.tools.config_exe == gui / L"config_form.exe" &&
-                split.tools.batch_needs_install_root, "separate install did not prefer GUI helpers over old copies");
+        const auto missing_script = CheckInstallation(separate, python);
+        Require(missing_script.backend_ready && !missing_script.ready() && missing_script.missing.size() == 1 &&
+                missing_script.missing.front() == L"core/tools/config_form.py",
+                "the obsolete executable should not substitute for the configuration script");
+        put(separate / L"core/tools/config_form.py");
+        const auto no_python = CheckInstallation(separate, {});
+        Require(no_python.backend_ready && !no_python.ready() && no_python.tools.python_exe.empty(),
+                "an existing backend and scripts should still require Python");
+        const auto installed = CheckInstallation(separate, python);
+        Require(installed.ready() && installed.tools.root_dir == separate && installed.tools.python_exe == python,
+                "a selected installation should run its scripts with PATH Python");
+        const auto local_python = separate / L".venv/Scripts/python.exe";
+        put(local_python);
+        const auto with_venv = CheckInstallation(separate, python);
+        Require(with_venv.ready() && with_venv.tools.python_exe == local_python,
+                "the installation's virtual environment should take priority over PATH");
 
-        backend(gui, L"start_server.exe", put);
-        const auto local = CheckInstallation(gui, gui, {});
-        Require(local.ready() && !local.tools.batch_needs_install_root,
-                "complete same-directory installation should use its own root");
         const auto source = base / L"源码 安装";
         backend(source, L"start_server.py", put);
         put(source / L"batch_transcribe.py");
         put(source / L"core/tools/config_form.py");
-        Require(!CheckInstallation(source, source, {}).ready(), "script-only installation without Python was accepted");
-        const auto tools = CheckInstallation(source, source, base / L"python.exe");
-        Require(tools.ready() && tools.tools.use_python_for_batch && tools.tools.use_python_for_config,
-                "script installation with Python should be supported");
+        Require(!CheckInstallation(source, {}).ready(), "script-only installation without Python was accepted");
+        Require(CheckInstallation(source, python).ready(), "script installation with Python should be supported");
         fs::remove(separate / L"config_client.py");
-        Require(!CheckInstallation(separate, gui, {}).ready(), "partial or stale installation was accepted");
+        Require(!CheckInstallation(separate, python).ready(), "partial or stale installation was accepted");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

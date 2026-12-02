@@ -69,12 +69,13 @@ fs::path ExeDirectory() {
 }
 
 fs::path FindPython() {
-    std::wstring path(32768, L'\0');
-    const DWORD length = SearchPathW(nullptr, L"python.exe", nullptr,
-                                     static_cast<DWORD>(path.size()), path.data(), nullptr);
-    if (!length || length >= path.size()) return {};
+    const DWORD size = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    if (!size) return {};
+    std::wstring path(size, L'\0');
+    const DWORD length = GetEnvironmentVariableW(L"PATH", path.data(), size);
+    if (!length || length >= size) return {};
     path.resize(length);
-    return path;
+    return FindPathPython(path);
 }
 
 fs::path ReadInstallDirectory() {
@@ -96,10 +97,14 @@ bool SaveInstallDirectory(const std::wstring& path) {
 }
 
 bool OfferChooseFolder(const fs::path& path, const InstallCheck& check) {
-    const auto* title = check.backend_ready ? L"缺少 CapsWriter 图形界面组件" : L"未找到完整的 CapsWriter 安装";
+    const auto* title = check.backend_ready ? L"图形界面所需组件缺失" : L"未找到完整的 CapsWriter 安装";
     std::wstring description = check.backend_ready
-        ? L"已找到 CapsWriter 服务端。请将图形界面更新 ZIP 完整解压到服务端所在目录，然后重新打开 CapsWriter.exe。"
+        ? L"已找到 CapsWriter 服务端。若缺少脚本，请将图形界面更新 ZIP 完整解压到服务端所在目录。"
         : L"请选择包含服务端和配置文件的 CapsWriter 安装目录。有效的目录会在下次启动时自动使用。";
+    if (check.backend_ready && check.tools.python_exe.empty()) {
+        description += L"\n请安装 Python 并将其添加到 PATH，然后在安装目录运行 "
+                       L"python -m pip install -r requirements-win-gui.txt。";
+    }
     if (!path.empty()) description += L"\n\n当前检查：" + path.native();
     if (!check.missing.empty()) {
         description += L"\n缺少以下组件：";
@@ -152,7 +157,7 @@ bool CapsWriterApp::ResolveToolPaths() {
     const auto python = FindPython();
     const fs::path explicit_root = ParseCommandLineRoot();
     auto root = explicit_root.empty() ? gui_dir : explicit_root;
-    auto check = CheckInstallation(root, gui_dir, python);
+    auto check = CheckInstallation(root, python);
     if (check.ready()) {
         paths_ = std::move(check.tools);
         return true;
@@ -161,7 +166,7 @@ bool CapsWriterApp::ResolveToolPaths() {
     if (explicit_root.empty()) {
         const auto saved = ReadInstallDirectory();
         if (!saved.empty()) {
-            auto remembered = CheckInstallation(saved, gui_dir, python);
+            auto remembered = CheckInstallation(saved, python);
             if (remembered.ready()) {
                 paths_ = std::move(remembered.tools);
                 return true;
@@ -174,7 +179,7 @@ bool CapsWriterApp::ResolveToolPaths() {
     while (OfferChooseFolder(root, check)) {
         root = ChooseInstallDirectory(root);
         if (root.empty()) return false;
-        check = CheckInstallation(root, gui_dir, python);
+        check = CheckInstallation(root, python);
         if (check.ready()) {
             paths_ = std::move(check.tools);
             if (!SaveInstallDirectory(paths_.root_dir)) {
@@ -203,13 +208,9 @@ void CapsWriterApp::RefreshModels() {
 
 ProcessConfig CapsWriterApp::BatchHelperCommand() const {
     ProcessConfig cfg;
-    cfg.exe = paths_.batch_exe;
+    cfg.exe = paths_.python_exe;
     cfg.working_dir = paths_.root_dir;
-    if (paths_.use_python_for_batch) {
-        cfg.args = {L"-X", L"utf8", L"-u", L"batch_transcribe.py"};
-    } else if (paths_.batch_needs_install_root) {
-        cfg.args = {L"--install-root", paths_.root_dir};
-    }
+    cfg.args = {L"-X", L"utf8", L"-u", L"batch_transcribe.py"};
     return cfg;
 }
 
@@ -219,7 +220,10 @@ void CapsWriterApp::ForwardHelperLog(HWND window, std::string line) {
         owned_server_ = line.substr(owner_prefix.size());
         return;
     }
+    const bool missing_dependency = line.find("ModuleNotFoundError:") != std::string::npos;
     PostLog(window, std::move(line));
+    if (missing_dependency)
+        PostLog(window, "ERROR 请在安装目录运行 python -m pip install -r requirements-win-gui.txt 安装转录依赖。");
 }
 
 void CapsWriterApp::WarmUpDefaultModel() {
@@ -282,7 +286,7 @@ void CapsWriterApp::StartBatch(const std::wstring& target,
     if (!batch_proc_->Start(cfg, show_log, [target_window](int code) {
             PostMessageW(target_window, WM_APP_EXIT, 0, static_cast<LPARAM>(code));
         })) {
-        show_log("ERROR 无法启动批量转录。请检查 batch_transcribe.exe 或 Python 环境。");
+        show_log("ERROR 无法启动批量转录。请检查 batch_transcribe.py 和 Python 环境。");
         PostMessageW(target_window, WM_APP_EXIT, 0, 2);
     }
 }

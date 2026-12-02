@@ -19,7 +19,7 @@ struct ConfigResult {
 // The config tool reads assignments without importing or executing the user's config files.
 class ConfigBridge {
 public:
-    ConfigBridge(std::wstring root_dir, std::wstring config_exe, bool use_python);
+    ConfigBridge(std::wstring root_dir, std::wstring python_exe);
     ConfigResult DumpConfig() const;
     ConfigResult ApplyConfig(const ConfigFields& original, const ConfigFields& edited) const;
 
@@ -31,6 +31,5 @@ private:
     RunResult Run(const wchar_t* command, const std::string& input = {}) const;
 
     std::wstring root_dir_;
-    std::wstring config_exe_;
-    bool use_python_;
+    std::wstring python_exe_;
 };
